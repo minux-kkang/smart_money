@@ -175,35 +175,74 @@ export function parseSingleSubItemChunk(chunk: string, idx: number): SubItem | n
 }
 
 /**
+ * Detect corrupted sub-item artifacts that were mistakenly parsed from installment memo tags
+ * like "[할부:1/6|무이자|원금:1,800,000원|시작:2026-12-06]"
+ */
+export function isInstallmentArtifactSubItem(item?: SubItem | null): boolean {
+  if (!item) return true;
+  const name = String(item.name || '').trim();
+  if (!name) return false;
+  if (/^\[?할부[:\s]/i.test(name)) return true;
+  if (/^(?:무이자|유이자|일시납|연\s*[0-9.]+%)$/i.test(name)) return true;
+  if (/^원금$/.test(name)) return true;
+  if (/^(?:시작|완납)\s*:?\s*(?:\d{4}-\d{2}-\d{2})?\]?$/.test(name)) return true;
+  if (/^이자\s*[0-9,]+원\s*포함\)?$/.test(name)) return true;
+  return false;
+}
+
+/**
+ * Filter out any corrupted installment-tag artifact sub-items from a SubItem array
+ */
+export function sanitizeSubItems(items?: SubItem[]): SubItem[] {
+  if (!items || items.length === 0) return [];
+  return items.filter((item) => !isInstallmentArtifactSubItem(item));
+}
+
+/**
  * Parse sub-items from any text (memo string or dedicated '세부품목' column)
  * Supports both comma and non-comma numbers ("2,500원", "2500원", "2,500", "2500")
  * Supports bracketed ([세부품목: ...]) and unbracketed raw column formats.
+ * Never treats installment metadata tags ([할부:...]) as sub-items.
  */
-export function parseSubItemsFromMemo(memo?: string): SubItem[] {
+export function parseSubItemsFromMemo(
+  memo?: string,
+  options?: { allowUnbracketed?: boolean }
+): SubItem[] {
   if (!memo) return [];
-  const trimmed = memo.trim();
-  if (!trimmed) return [];
+  const allowUnbracketed = options?.allowUnbracketed ?? true;
+
+  // Strip non-subitem system tags first so installment tags like
+  // [할부:1/6|무이자|원금:1,800,000원|시작:2026-11-13] are NEVER misparsed as sub-items!
+  const cleanedSource = memo
+    .replace(/\[할부:[^\]]*\]/gi, ' ')
+    .replace(/\(이자\s*[0-9,]+원\s*포함\)/gi, ' ')
+    .replace(/\[(?:정기예산|고정지출|정기지출|특별지출|비정기지출)\]/gi, ' ')
+    .trim();
+
+  if (!cleanedSource) return [];
 
   // Check JSON format first
-  const jsonMatch = trimmed.match(/\[subItems:\s*(\[.*?\])\s*\]/);
+  const jsonMatch = cleanedSource.match(/\[subItems:\s*(\[.*?\])\s*\]/);
   if (jsonMatch) {
     try {
       const parsed = JSON.parse(jsonMatch[1]);
       if (Array.isArray(parsed)) {
-        return parsed.map((item, idx) => {
-          const qty = Number(item.quantity || item.qty) || 1;
-          const amt = Number(item.amount || item.price || 0);
-          const unitPrice = Number(item.unitPrice) || (qty > 0 ? Math.round(amt / qty) : amt);
-          return {
-            id: item.id || `sub_${idx}_${Date.now()}`,
-            name: String(item.name || item.item || ''),
-            amount: amt,
-            quantity: qty,
-            unitPrice: unitPrice,
-            category: item.category ? String(item.category) : undefined,
-            memo: item.memo ? String(item.memo) : undefined,
-          };
-        });
+        return sanitizeSubItems(
+          parsed.map((item, idx) => {
+            const qty = Number(item.quantity || item.qty) || 1;
+            const amt = Number(item.amount || item.price || 0);
+            const unitPrice = Number(item.unitPrice) || (qty > 0 ? Math.round(amt / qty) : amt);
+            return {
+              id: item.id || `sub_${idx}_${Date.now()}`,
+              name: String(item.name || item.item || ''),
+              amount: amt,
+              quantity: qty,
+              unitPrice: unitPrice,
+              category: item.category ? String(item.category) : undefined,
+              memo: item.memo ? String(item.memo) : undefined,
+            };
+          })
+        );
       }
     } catch {
       // ignore
@@ -211,8 +250,11 @@ export function parseSubItemsFromMemo(memo?: string): SubItem[] {
   }
 
   // Check bracketed format: [세부: ...] or [세부품목: ...] or [세부내역: ...]
-  const bracketMatch = trimmed.match(/\[(?:세부|세부품목|세부내역):\s*([^\]]+)\]/i);
-  const targetText = bracketMatch ? bracketMatch[1] : trimmed;
+  const bracketMatch = cleanedSource.match(/\[(?:세부|세부품목|세부내역):\s*([^\]]+)\]/i);
+  if (!bracketMatch && !allowUnbracketed) {
+    return [];
+  }
+  const targetText = bracketMatch ? bracketMatch[1] : cleanedSource;
 
   // If text was not bracketed, check if it looks like sub-item content
   // (e.g. contains '|', newlines, or patterns like "X원", numbers with item names)
@@ -239,7 +281,7 @@ export function parseSubItemsFromMemo(memo?: string): SubItem[] {
     }
   });
 
-  return items;
+  return sanitizeSubItems(items);
 }
 
 /**
@@ -247,8 +289,9 @@ export function parseSubItemsFromMemo(memo?: string): SubItem[] {
  * Example output: "우유 2,500원 | 빵 3,000원 | 사과 2개 5,000원"
  */
 export function formatSubItemsForColumn(subItems?: SubItem[]): string {
-  if (!subItems || subItems.length === 0) return '';
-  return subItems
+  const cleanItems = sanitizeSubItems(subItems);
+  if (cleanItems.length === 0) return '';
+  return cleanItems
     .filter((s) => s.name || (s.amount && s.amount > 0))
     .map((s) => {
       const catPart = s.category ? `(${s.category})` : '';
@@ -261,7 +304,7 @@ export function formatSubItemsForColumn(subItems?: SubItem[]): string {
 
 /**
  * Cleanly strip system tags ([정기예산], [특별지출], [세부품목: ...]) from memo string
- * Leaves only the user's authentic personal notes.
+ * Preserves [할부:...] metadata tag so installment tracking continues working across reloads.
  */
 export function stripTagsFromMemo(memo?: string): string {
   if (!memo) return '';
@@ -274,6 +317,16 @@ export function stripTagsFromMemo(memo?: string): string {
 }
 
 /**
+ * Strip ALL machine tags (including [할부:...]) for clean human-readable display in transaction rows
+ */
+export function getDisplayMemo(memo?: string): string {
+  if (!memo) return '';
+  return stripTagsFromMemo(memo)
+    .replace(/\[할부:[^\]]*\]/gi, '')
+    .trim();
+}
+
+/**
  * Format sub-items into a concise string for Google Sheet memo (backward compatibility fallback)
  */
 export function serializeSubItemsToMemo(
@@ -282,12 +335,13 @@ export function serializeSubItemsToMemo(
 ): string {
   // Strip existing sub-item tags from base memo
   const cleanMemo = stripTagsFromMemo(baseMemo);
+  const cleanItems = sanitizeSubItems(subItems);
 
-  if (!subItems || subItems.length === 0) {
+  if (cleanItems.length === 0) {
     return cleanMemo;
   }
 
-  const itemsSummary = formatSubItemsForColumn(subItems);
+  const itemsSummary = formatSubItemsForColumn(cleanItems);
   const subTag = `[세부품목: ${itemsSummary}]`;
   return cleanMemo ? `${subTag} ${cleanMemo}` : subTag;
 }
@@ -302,14 +356,17 @@ export function getSubItemsForTransaction(
   tx: Transaction,
   cachedMap?: StoredSubItemsMap
 ): SubItem[] {
-  // 1. Authoritative: already parsed from the Google Sheet subItems column
+  // 1. Authoritative: already parsed from the Google Sheet subItems column (sanitized)
   if (tx.subItems && tx.subItems.length > 0) {
-    return tx.subItems;
+    const clean = sanitizeSubItems(tx.subItems);
+    if (clean.length > 0) {
+      return clean;
+    }
   }
 
-  // 2. Authoritative: parse from transaction's own memo tag if present
+  // 2. Authoritative: parse ONLY explicit bracketed sub-item tags from memo
   if (tx.memo) {
-    const fromMemo = parseSubItemsFromMemo(tx.memo);
+    const fromMemo = parseSubItemsFromMemo(tx.memo, { allowUnbracketed: false });
     if (fromMemo.length > 0) {
       return fromMemo;
     }
@@ -324,7 +381,7 @@ export function getSubItemsForTransaction(
   // 4. For local/pending unsynced transactions only, check local storage by ID
   const map = cachedMap || loadAllSubItems();
   if (tx.id && map[tx.id] && map[tx.id].length > 0) {
-    return map[tx.id];
+    return sanitizeSubItems(map[tx.id]);
   }
 
   return [];
@@ -338,7 +395,6 @@ export function enrichTransactionsWithSubItems(transactions: Transaction[]): Tra
 
   const enriched = transactions.map((tx) => {
     const subItems = getSubItemsForTransaction(tx, map);
-
 
     const isRecurring =
       tx.isRecurring !== undefined
@@ -361,7 +417,7 @@ export function enrichTransactionsWithSubItems(transactions: Transaction[]): Tra
     return {
       ...tx,
       memo: cleanMemo || undefined,
-      subItems: subItems.length > 0 ? subItems : tx.subItems,
+      subItems: subItems.length > 0 ? subItems : undefined,
       isRecurring,
       isSpecial,
     };

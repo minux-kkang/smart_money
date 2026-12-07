@@ -39,6 +39,7 @@ import {
   formatShortDate,
 } from '../types/ledger';
 import { getPaymentGroupBadge } from '../utils/paymentGroupUtils';
+import { sanitizeSubItems, getDisplayMemo } from '../services/subItemStorage';
 import {
   extractMonthNumberFromTab,
   extractYearFromTab,
@@ -174,7 +175,11 @@ function sanitizeMonthCache(raw: any): Record<number, Transaction[]> {
       if (m >= 1 && m <= 12) {
         if (!clean[m]) clean[m] = [];
         if (!clean[m].some((existing) => existing.id === t.id)) {
-          clean[m].push(t);
+          const cleanSubs = sanitizeSubItems(t.subItems);
+          clean[m].push({
+            ...t,
+            subItems: cleanSubs.length > 0 ? cleanSubs : undefined,
+          });
         }
       }
     });
@@ -2085,11 +2090,15 @@ export const AnnualMatrixView: React.FC<AnnualMatrixViewProps> = ({
                                 </span>
                               );
                             })()}
-                            {item.tx.memo && (
-                              <span className="truncate max-w-[220px] text-slate-500" title={item.tx.memo}>
-                                {item.tx.memo}
-                              </span>
-                            )}
+                            {(() => {
+                              const cleanDisplayMemo = getDisplayMemo(item.tx.memo);
+                              if (!cleanDisplayMemo) return null;
+                              return (
+                                <span className="truncate max-w-[220px] text-slate-500" title={cleanDisplayMemo}>
+                                  {cleanDisplayMemo}
+                                </span>
+                              );
+                            })()}
                           </div>
                         </div>
 

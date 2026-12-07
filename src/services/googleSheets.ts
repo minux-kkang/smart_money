@@ -1192,8 +1192,8 @@ export function analyzeSheetStructure(
     );
 
     const parsedSubItems = rawSubItemsText
-      ? parseSubItemsFromMemo(rawSubItemsText)
-      : (rawMemo ? parseSubItemsFromMemo(rawMemo) : []);
+      ? parseSubItemsFromMemo(rawSubItemsText, { allowUnbracketed: true })
+      : (rawMemo ? parseSubItemsFromMemo(rawMemo, { allowUnbracketed: false }) : []);
 
     const cleanMemo = stripTagsFromMemo(rawMemo);
 

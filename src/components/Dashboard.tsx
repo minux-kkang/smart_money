@@ -59,13 +59,21 @@ import { CopyPasteModal } from './CopyPasteModal';
 import { DailyPaceComparisonModal } from './DailyPaceComparisonModal';
 import { ExpenseInputForm } from './ExpenseInputForm';
 import { YearDashboardData } from '../data/userLedgerData';
-import { saveSubItemsForTransaction, serializeSubItemsToMemo } from '../services/subItemStorage';
+import {
+  saveSubItemsForTransaction,
+  serializeSubItemsToMemo,
+  getDisplayMemo,
+} from '../services/subItemStorage';
 import { getPaymentGroupBadge } from '../utils/paymentGroupUtils';
 import {
   parseInstallmentMeta,
   loadInstallmentPlans,
   deleteInstallmentPlan,
+  estimateRemainingInstallmentPayoff,
+  isSameInstallmentSeries,
+  stripInstallmentSuffix,
   InstallmentPlan,
+  InstallmentLumpSumPayload,
 } from '../services/installmentStorage';
 import { extractYearFromTab, findAllYearTabs } from '../services/googleSheets';
 
@@ -112,6 +120,7 @@ interface DashboardProps {
   activeYear?: string;
   onSelectYearTab?: (tabTitle: string) => void;
   requestedMonth?: { month: string; seq: number } | null;
+  onSettleInstallmentLumpSum?: (payload: InstallmentLumpSumPayload) => Promise<void>;
 }
 
 export function extractMonthFromDate(dateStr?: string, sheetTitle?: string): number | null {
@@ -200,6 +209,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
   activeYear,
   onSelectYearTab,
   requestedMonth,
+  onSettleInstallmentLumpSum,
 }) => {
   // Daily Pace Comparison Modal state (User request: 11월 총 지출 클릭 시 지난 달들과 일자별 지출 비교 그래프)
   const [isDailyPaceModalOpen, setIsDailyPaceModalOpen] = useState<boolean>(false);
@@ -233,13 +243,21 @@ export const Dashboard: React.FC<DashboardProps> = ({
   >('all');
   const [isInstallmentModalOpen, setIsInstallmentModalOpen] = useState<boolean>(false);
   const [confirmDeletePlanId, setConfirmDeletePlanId] = useState<string | null>(null);
+  const [settlingCardId, setSettlingCardId] = useState<string | null>(null);
+  const [cardPayoffAmountStr, setCardPayoffAmountStr] = useState<string>('');
+  const [cardPayoffDate, setCardPayoffDate] = useState<string>('');
+  const [isCardSettling, setIsCardSettling] = useState<boolean>(false);
   const [installmentPlans, setInstallmentPlans] = useState<InstallmentPlan[]>(() =>
     loadInstallmentPlans(spreadsheetId)
   );
 
   React.useEffect(() => {
     setInstallmentPlans(loadInstallmentPlans(spreadsheetId));
-    if (!isInstallmentModalOpen) setConfirmDeletePlanId(null);
+    if (!isInstallmentModalOpen) {
+      setConfirmDeletePlanId(null);
+      setSettlingCardId(null);
+      setIsCardSettling(false);
+    }
   }, [spreadsheetId, transactions, isInstallmentModalOpen]);
   const [excludeSpecialExpense, setExcludeSpecialExpense] = useState<boolean>(false);
   const activeTabYear = useMemo(() => extractYearFromTab(activeSheetTitle), [activeSheetTitle]);
@@ -696,14 +714,20 @@ export const Dashboard: React.FC<DashboardProps> = ({
 
   // Scoped transactions for active month filter (critical for unified year tabs containing 1~12월)
   const scopeTransactions = useMemo(() => {
-    if (selectedMonthFilter === 'all') return transactions;
-    const mNum = parseInt(selectedMonthFilter, 10);
-    if (isNaN(mNum)) return transactions;
     return transactions.filter((t) => {
+      if (activeTabYear !== null && t.date) {
+        const yMatch = String(t.date).trim().match(/^(\d{4})[-/.]/);
+        if (yMatch && parseInt(yMatch[1], 10) !== activeTabYear) {
+          return false;
+        }
+      }
+      if (selectedMonthFilter === 'all') return true;
+      const mNum = parseInt(selectedMonthFilter, 10);
+      if (isNaN(mNum)) return true;
       const txMonth = extractMonthFromDate(t.date, t.sheetTitle);
       return txMonth === null || txMonth === mNum;
     });
-  }, [transactions, selectedMonthFilter]);
+  }, [transactions, selectedMonthFilter, activeTabYear]);
 
   // Metrics Calculation
   const metrics = useMemo(() => {
@@ -1055,6 +1079,14 @@ export const Dashboard: React.FC<DashboardProps> = ({
           if (selectedRecurringFilter === 'installment' && !parseInstallmentMeta(t)) return false;
         }
 
+        // Year guard in unified yearly tab so future-year pending installments never leak into current year
+        if (activeTabYear !== null && t.date) {
+          const yMatch = String(t.date).trim().match(/^(\d{4})[-/.]/);
+          if (yMatch && parseInt(yMatch[1], 10) !== activeTabYear) {
+            return false;
+          }
+        }
+
         // Month filter - robustly extract month from date or sheet title
         if (selectedMonthFilter !== 'all') {
           const mNum = parseInt(selectedMonthFilter, 10);
@@ -1107,6 +1139,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
     selectedRecurringFilter,
     excludeSpecialExpense,
     selectedMonthFilter,
+    activeTabYear,
     searchQuery,
     sortField,
     sortAsc,
@@ -1129,17 +1162,28 @@ export const Dashboard: React.FC<DashboardProps> = ({
         isInterestFree: boolean;
         totalPrincipal?: number;
         startDate?: string;
-        rows: Array<{ tx: Transaction; current: number; total: number }>;
+        hasSettledRow: boolean;
+        settledAt?: string;
+        rows: Array<{ tx: Transaction; current: number; total: number; isSettled: boolean }>;
       }
     >();
 
     transactions.forEach((t) => {
       const meta = parseInstallmentMeta(t);
       if (!meta) return;
-      const baseDesc = (t.description || '').replace(/\s*\(할부\s*\d+\/\d+\)\s*$/, '').trim();
+      const baseDesc = stripInstallmentSuffix(t.description || '');
       const existing = sheetDiscoveredMap.get(meta.planKey);
       if (existing) {
-        existing.rows.push({ tx: t, current: meta.current, total: meta.total });
+        existing.rows.push({
+          tx: t,
+          current: meta.current,
+          total: meta.total,
+          isSettled: Boolean(meta.isSettled),
+        });
+        if (meta.isSettled) {
+          existing.hasSettledRow = true;
+          existing.settledAt = t.date;
+        }
       } else {
         sheetDiscoveredMap.set(meta.planKey, {
           key: meta.planKey,
@@ -1151,29 +1195,85 @@ export const Dashboard: React.FC<DashboardProps> = ({
           isInterestFree: meta.isInterestFree,
           totalPrincipal: meta.totalPrincipal,
           startDate: meta.startDate || t.date,
-          rows: [{ tx: t, current: meta.current, total: meta.total }],
+          hasSettledRow: Boolean(meta.isSettled),
+          settledAt: meta.isSettled ? t.date : undefined,
+          rows: [
+            {
+              tx: t,
+              current: meta.current,
+              total: meta.total,
+              isSettled: Boolean(meta.isSettled),
+            },
+          ],
         });
       }
     });
+
+    const pickTargetRowForSettle = (
+      rows: Array<{ tx: Transaction; current: number; total: number; isSettled: boolean }>
+    ) => {
+      const eligible = rows
+        .filter((r) => !r.isSettled && r.current < r.total)
+        .sort((a, b) => a.current - b.current);
+      if (eligible.length === 0) return null;
+      return eligible.find((r) => (r.tx.date || '') >= todayYMD) || eligible[eligible.length - 1];
+    };
 
     const matchedKeys = new Set<string>();
     const savedCards = installmentPlans.map((plan) => {
       const expectedKey = `${plan.description.trim()}__${plan.months}__${plan.startDate}`;
       const fallbackKey = `${plan.description.trim()}__${plan.months}`;
+      const matchedSheet =
+        sheetDiscoveredMap.get(expectedKey) ||
+        sheetDiscoveredMap.get(fallbackKey) ||
+        Array.from(sheetDiscoveredMap.values()).find(
+          (item) =>
+            item.total === plan.months && item.description.trim() === plan.description.trim()
+        );
+      if (matchedSheet) matchedKeys.add(matchedSheet.key);
       if (sheetDiscoveredMap.has(expectedKey)) matchedKeys.add(expectedKey);
       if (sheetDiscoveredMap.has(fallbackKey)) matchedKeys.add(fallbackKey);
 
-      const paidCount = plan.schedule.filter((s) => s.date <= todayYMD).length;
-      const remainingCount = Math.max(0, plan.schedule.length - paidCount);
-      const remainingAmount = plan.schedule
-        .filter((s) => s.date > todayYMD)
-        .reduce((acc, s) => acc + s.amount, 0);
+      const isSettled = Boolean(plan.settledAt || matchedSheet?.hasSettledRow);
+      const paidCount = isSettled
+        ? plan.months
+        : plan.schedule.filter((s) => s.date <= todayYMD).length;
+      const remainingCount = isSettled ? 0 : Math.max(0, plan.schedule.length - paidCount);
+      const remainingAmount = isSettled
+        ? 0
+        : plan.schedule
+            .filter((s) => s.date > todayYMD)
+            .reduce((acc, s) => acc + s.amount, 0);
       const monthlyAvg =
         plan.schedule.length > 0 ? Math.round(plan.totalPayable / plan.schedule.length) : 0;
+
+      const matchingSheetRows =
+        matchedSheet?.rows ||
+        transactions
+          .map((t) => {
+            const m = parseInstallmentMeta(t);
+            if (!m) return null;
+            const targetMeta = {
+              current: 1,
+              total: plan.months,
+              isInterestFree: plan.annualInterestRate <= 0,
+              startDate: plan.startDate,
+              baseDescription: plan.description.trim(),
+              planKey: expectedKey,
+            };
+            if (!isSameInstallmentSeries(targetMeta, m)) return null;
+            return { tx: t, current: m.current, total: m.total, isSettled: Boolean(m.isSettled) };
+          })
+          .filter(
+            (x): x is { tx: Transaction; current: number; total: number; isSettled: boolean } =>
+              Boolean(x)
+          );
 
       return {
         id: plan.id,
         isSavedPlan: true,
+        isSettled,
+        settledAt: plan.settledAt || matchedSheet?.settledAt,
         plan,
         description: plan.description,
         category: plan.category,
@@ -1189,6 +1289,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
         paidCount,
         remainingCount,
         remainingAmount,
+        nextTargetRow: isSettled ? null : pickTargetRowForSettle(matchingSheetRows),
       };
     });
 
@@ -1203,13 +1304,18 @@ export const Dashboard: React.FC<DashboardProps> = ({
                 sortedRows.reduce((acc, r) => acc + r.tx.amount, 0) / sortedRows.length
               )
             : 0;
-        const paidCount = Math.min(item.total, latestRow ? latestRow.current : sortedRows.length);
-        const remainingCount = Math.max(0, item.total - paidCount);
+        const isSettled = item.hasSettledRow;
+        const paidCount = isSettled
+          ? item.total
+          : Math.min(item.total, latestRow ? latestRow.current : sortedRows.length);
+        const remainingCount = isSettled ? 0 : Math.max(0, item.total - paidCount);
         const totalEst = item.totalPrincipal || avgAmt * item.total;
 
         return {
           id: `sheet_${item.key}`,
           isSavedPlan: false,
+          isSettled,
+          settledAt: item.settledAt,
           plan: null as InstallmentPlan | null,
           description: item.description,
           category: item.category,
@@ -1224,13 +1330,13 @@ export const Dashboard: React.FC<DashboardProps> = ({
           monthlyAvg: avgAmt,
           paidCount,
           remainingCount,
-          remainingAmount: avgAmt * remainingCount,
-          sheetRows: sortedRows,
+          remainingAmount: isSettled ? 0 : avgAmt * remainingCount,
+          nextTargetRow: isSettled ? null : pickTargetRowForSettle(sortedRows),
         };
       });
 
     const allCards = [...savedCards, ...sheetOnlyCards];
-    const activeCards = allCards.filter((c) => c.remainingCount > 0);
+    const activeCards = allCards.filter((c) => c.remainingCount > 0 && !c.isSettled);
     const totalRemainingAmount = activeCards.reduce((acc, c) => acc + c.remainingAmount, 0);
     const monthlyCommitment = activeCards.reduce((acc, c) => acc + c.monthlyAvg, 0);
 
@@ -2499,6 +2605,16 @@ export const Dashboard: React.FC<DashboardProps> = ({
                                   {(() => {
                                     const instMeta = parseInstallmentMeta(t);
                                     if (!instMeta) return null;
+                                    if (instMeta.isSettled) {
+                                      return (
+                                        <span
+                                          className="text-[9px] font-black text-emerald-700 bg-emerald-100 px-1.5 py-0.2 rounded border border-emerald-300 shrink-0 whitespace-nowrap"
+                                          title="할부 중도 일시납 완료"
+                                        >
+                                          ✓ 일시납
+                                        </span>
+                                      );
+                                    }
                                     return (
                                       <span
                                         className="text-[9px] font-black text-indigo-700 bg-indigo-100 px-1.5 py-0.2 rounded border border-indigo-300 shrink-0 whitespace-nowrap"
@@ -2762,6 +2878,11 @@ export const Dashboard: React.FC<DashboardProps> = ({
 
                     // 2. Regular single row for items without sub-items
                     const isIncome = t.type === 'income';
+                    const rowInstMeta = parseInstallmentMeta(t);
+                    const displayMemo = getDisplayMemo(t.memo);
+                    const displayDescription = rowInstMeta
+                      ? stripInstallmentSuffix(t.description) || t.description
+                      : t.description;
 
                     return (
                       <React.Fragment key={t.id}>
@@ -2779,6 +2900,10 @@ export const Dashboard: React.FC<DashboardProps> = ({
                             ? 'bg-blue-50/80 border-l-4 border-blue-600'
                             : isIncome
                             ? 'bg-emerald-50/30 hover:bg-emerald-50/60 border-l-4 border-emerald-500'
+                            : rowInstMeta?.isSettled
+                            ? 'bg-emerald-50/25 hover:bg-emerald-50/60 border-l-4 border-emerald-400'
+                            : rowInstMeta
+                            ? 'bg-indigo-50/35 hover:bg-indigo-50/70 border-l-4 border-indigo-400'
                             : 'hover:bg-blue-50/30'
                         }`}
                       >
@@ -2854,7 +2979,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
                                     : t.description
                                 }
                               >
-                                {t.description}
+                                {displayDescription}
                               </span>
 
                               {t.createdAt && t.createdAt > Date.now() - 600000 && (
@@ -2867,18 +2992,23 @@ export const Dashboard: React.FC<DashboardProps> = ({
                                   입금
                                 </span>
                               )}
-                              {(() => {
-                                const instMeta = parseInstallmentMeta(t);
-                                if (!instMeta) return null;
-                                return (
+                              {rowInstMeta && (
+                                rowInstMeta.isSettled ? (
+                                  <span
+                                    className="text-[9px] font-black text-emerald-700 bg-emerald-100 px-1.5 py-0.2 rounded border border-emerald-300 shrink-0 whitespace-nowrap"
+                                    title="할부 중도 일시납 완료"
+                                  >
+                                    ✓ 일시납
+                                  </span>
+                                ) : (
                                   <span
                                     className="text-[9px] font-black text-indigo-700 bg-indigo-100 px-1.5 py-0.2 rounded border border-indigo-300 shrink-0 whitespace-nowrap"
-                                    title={`카드 할부 ${instMeta.current}/${instMeta.total}${instMeta.rateLabel ? ` · ${instMeta.rateLabel}` : ''}${instMeta.totalPrincipal ? ` · 원금 ${instMeta.totalPrincipal.toLocaleString('ko-KR')}원` : ''}`}
+                                    title={`카드 할부 ${rowInstMeta.current}/${rowInstMeta.total}${rowInstMeta.rateLabel ? ` · ${rowInstMeta.rateLabel}` : ''}${rowInstMeta.totalPrincipal ? ` · 원금 ${rowInstMeta.totalPrincipal.toLocaleString('ko-KR')}원` : ''}`}
                                   >
-                                    💳 {instMeta.current}/{instMeta.total}
+                                    할부 {rowInstMeta.current}/{rowInstMeta.total}
                                   </span>
-                                );
-                              })()}
+                                )
+                              )}
                             </div>
 
                             {/* 모바일 보조 라인: 분류 태그 & 메모 */}
@@ -2897,20 +3027,20 @@ export const Dashboard: React.FC<DashboardProps> = ({
                               >
                                 {t.category}
                               </span>
-                              {t.memo && (
-                                <span className="truncate max-w-[160px] text-slate-400" title={t.memo}>
-                                  {t.memo}
+                              {displayMemo && (
+                                <span className="truncate max-w-[160px] text-slate-400" title={displayMemo}>
+                                  {displayMemo}
                                 </span>
                               )}
                             </div>
 
                             {/* 데스크탑 메모 (데스크탑은 분류 컬럼이 별도로 표시되므로 메모만 표기) */}
-                            {t.memo && (
+                            {displayMemo && (
                               <div
                                 className="hidden sm:block text-[10px] text-slate-400 truncate max-w-xs mt-0.5"
-                                title={t.memo}
+                                title={displayMemo}
                               >
-                                {t.memo}
+                                {displayMemo}
                               </div>
                             )}
                           </div>
@@ -3499,6 +3629,7 @@ export const Dashboard: React.FC<DashboardProps> = ({
                 handleOpenCopyModal(tx);
               }}
               onSplitTransactionFromEdit={handleSplitTransaction}
+              onSettleInstallmentLumpSum={onSettleInstallmentLumpSum}
               onClose={() => setEditModalTx(null)}
               isModal={true}
               customCategories={customCategories}
@@ -4064,9 +4195,45 @@ export const Dashboard: React.FC<DashboardProps> = ({
                           </div>
                         </div>
 
-                        {item.isSavedPlan && (
-                          <div className="flex items-center gap-1 shrink-0">
-                            {confirmDeletePlanId === item.id ? (
+                        <div className="flex items-center gap-1 shrink-0">
+                          {!item.isSettled &&
+                            item.remainingCount > 0 &&
+                            item.nextTargetRow &&
+                            onSettleInstallmentLumpSum && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (settlingCardId === item.id) {
+                                    setSettlingCardId(null);
+                                    return;
+                                  }
+                                  const targetMeta = parseInstallmentMeta(item.nextTargetRow!.tx);
+                                  const est = targetMeta
+                                    ? estimateRemainingInstallmentPayoff({
+                                        targetTx: item.nextTargetRow!.tx,
+                                        meta: targetMeta,
+                                        allTransactions: transactions,
+                                        savedPlans: installmentPlans,
+                                      })
+                                    : null;
+                                  setSettlingCardId(item.id);
+                                  setCardPayoffAmountStr(
+                                    (est?.remainingScheduledAmount || item.remainingAmount).toLocaleString('ko-KR')
+                                  );
+                                  setCardPayoffDate(item.nextTargetRow!.tx.date || todayYMD);
+                                }}
+                                className={`px-2 py-1 rounded-lg text-[10.5px] font-black border transition cursor-pointer ${
+                                  settlingCardId === item.id
+                                    ? 'bg-indigo-700 text-white border-indigo-700'
+                                    : 'bg-indigo-50 text-indigo-700 border-indigo-200 hover:bg-indigo-100'
+                                }`}
+                                title="남은 할부 금액을 한 번에 일시납 처리합니다"
+                              >
+                                {settlingCardId === item.id ? '취소' : '일시납'}
+                              </button>
+                            )}
+                          {item.isSavedPlan && (
+                            confirmDeletePlanId === item.id ? (
                               <>
                                 <button
                                   type="button"
@@ -4097,10 +4264,125 @@ export const Dashboard: React.FC<DashboardProps> = ({
                               >
                                 <Trash2 className="w-4 h-4" />
                               </button>
-                            )}
-                          </div>
-                        )}
+                            )
+                          )}
+                        </div>
                       </div>
+
+                      {/* Inline Lump-Sum Settlement Panel inside Card */}
+                      {settlingCardId === item.id &&
+                        item.nextTargetRow &&
+                        onSettleInstallmentLumpSum && (() => {
+                          const targetTx = item.nextTargetRow.tx;
+                          const targetMeta = parseInstallmentMeta(targetTx);
+                          const est = targetMeta
+                            ? estimateRemainingInstallmentPayoff({
+                                targetTx,
+                                meta: targetMeta,
+                                allTransactions: transactions,
+                                savedPlans: installmentPlans,
+                              })
+                            : null;
+                          const fromIdx = item.nextTargetRow.current;
+                          return (
+                            <div className="p-3 bg-indigo-50/80 border border-indigo-200 rounded-xl space-y-2 animate-in fade-in duration-150">
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="text-[11px] font-black text-indigo-950">
+                                  {fromIdx}~{item.months}회차 남은 금액 일시납 정산
+                                </span>
+                                {est?.hasInterestDifference && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setCardPayoffAmountStr(
+                                        est.remainingPrincipalAmount.toLocaleString('ko-KR')
+                                      )
+                                    }
+                                    className="px-2 py-0.5 rounded-md text-[10px] font-bold bg-white text-indigo-700 border border-indigo-300 hover:bg-indigo-100 cursor-pointer"
+                                  >
+                                    잔여 원금만 ({est.remainingPrincipalAmount.toLocaleString('ko-KR')}원)
+                                  </button>
+                                )}
+                              </div>
+                              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                <div>
+                                  <label className="block text-[10px] font-bold text-indigo-900 mb-0.5">
+                                    일시납 금액
+                                  </label>
+                                  <div className="relative">
+                                    <input
+                                      type="text"
+                                      inputMode="numeric"
+                                      value={cardPayoffAmountStr}
+                                      onChange={(e) => {
+                                        const digits = e.target.value.replace(/[^0-9]/g, '');
+                                        setCardPayoffAmountStr(
+                                          digits ? parseInt(digits, 10).toLocaleString('ko-KR') : ''
+                                        );
+                                      }}
+                                      className="w-full px-2.5 py-1.5 pr-6 bg-white border border-indigo-300 rounded-lg text-xs font-black text-slate-900 focus:outline-none focus:border-indigo-600"
+                                    />
+                                    <span className="absolute right-2 top-1/2 -translate-y-1/2 text-[10.5px] font-bold text-slate-500">
+                                      원
+                                    </span>
+                                  </div>
+                                </div>
+                                <div>
+                                  <label className="block text-[10px] font-bold text-indigo-900 mb-0.5">
+                                    결제일
+                                  </label>
+                                  <input
+                                    type="date"
+                                    value={cardPayoffDate}
+                                    onChange={(e) => setCardPayoffDate(e.target.value)}
+                                    className="w-full px-2.5 py-1.5 bg-white border border-indigo-300 rounded-lg text-xs font-bold text-slate-900 focus:outline-none focus:border-indigo-600"
+                                  />
+                                </div>
+                              </div>
+                              <div className="flex items-center justify-between gap-2 pt-0.5">
+                                <span className="text-[10.5px] text-indigo-800 font-medium">
+                                  {fromIdx}회차 내역을 일시납으로 변경하고 이후 회차는 자동 삭제합니다.
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={isCardSettling || !cardPayoffAmountStr.replace(/[^0-9]/g, '')}
+                                  onClick={async () => {
+                                    const amt = parseInt(cardPayoffAmountStr.replace(/[^0-9]/g, '') || '0', 10);
+                                    if (!amt || amt <= 0) return;
+                                    setIsCardSettling(true);
+                                    try {
+                                      await onSettleInstallmentLumpSum({
+                                        targetTx,
+                                        payoffAmount: amt,
+                                        payoffDate: cardPayoffDate || targetTx.date,
+                                        fromIndex: fromIdx,
+                                        totalMonths: item.months,
+                                        baseDescription: item.description,
+                                        totalPrincipal: item.totalPrincipal,
+                                        startDate: item.startDate,
+                                        planId: item.plan?.id,
+                                      });
+                                      setSettlingCardId(null);
+                                      setInstallmentPlans(loadInstallmentPlans(spreadsheetId));
+                                    } finally {
+                                      setIsCardSettling(false);
+                                    }
+                                  }}
+                                  className="px-3 py-1.5 rounded-lg text-[11px] font-black text-white bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 transition cursor-pointer shrink-0 flex items-center gap-1"
+                                >
+                                  {isCardSettling ? (
+                                    <>
+                                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                      <span>처리 중...</span>
+                                    </>
+                                  ) : (
+                                    <span>일시납 처리</span>
+                                  )}
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })()}
 
                       {/* Progress Bar */}
                       <div className="space-y-1">
@@ -4109,7 +4391,9 @@ export const Dashboard: React.FC<DashboardProps> = ({
                             진행률 {item.paidCount}/{item.months}회 ({progressPct}%)
                           </span>
                           <span className={item.remainingCount > 0 ? 'text-rose-600' : 'text-emerald-600'}>
-                            {item.remainingCount > 0
+                            {item.isSettled
+                              ? `✓ 일시납 완료${item.settledAt ? ` (${item.settledAt})` : ''}`
+                              : item.remainingCount > 0
                               ? `잔여 ${item.remainingCount}회 · ${item.remainingAmount.toLocaleString('ko-KR')}원`
                               : '✓ 완납 완료'}
                           </span>

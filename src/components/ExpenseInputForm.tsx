@@ -61,9 +61,12 @@ import {
 import {
   buildInstallmentMemoTag,
   calculateInstallmentSchedule,
+  estimateRemainingInstallmentPayoff,
+  loadInstallmentPlans,
   parseInstallmentMeta,
   saveInstallmentPlan,
   InstallmentPlan,
+  InstallmentLumpSumPayload,
 } from '../services/installmentStorage';
 
 interface ExpenseInputFormProps {
@@ -84,6 +87,7 @@ interface ExpenseInputFormProps {
   onDeleteTransactionFromEdit?: (transaction: Transaction) => void;
   onCopyTransactionFromEdit?: (transaction: Transaction) => void;
   onSplitTransactionFromEdit?: (transaction: Transaction, subItems: SubItem[]) => Promise<void> | void;
+  onSettleInstallmentLumpSum?: (payload: InstallmentLumpSumPayload) => Promise<void>;
   subtitleOverride?: string;
   onClose?: () => void;
   isModal?: boolean;
@@ -127,6 +131,7 @@ export const ExpenseInputForm: React.FC<ExpenseInputFormProps> = ({
   onDeleteTransactionFromEdit,
   onCopyTransactionFromEdit,
   onSplitTransactionFromEdit,
+  onSettleInstallmentLumpSum,
   subtitleOverride,
   onClose,
   isModal = false,
@@ -312,6 +317,76 @@ export const ExpenseInputForm: React.FC<ExpenseInputFormProps> = ({
   const [isInstallmentEnabled, setIsInstallmentEnabled] = useState<boolean>(false);
   const [installmentMonths, setInstallmentMonths] = useState<number>(3);
   const [installmentRateStr, setInstallmentRateStr] = useState<string>('0');
+
+  // Mid-term Lump-Sum Payoff (중도 남은 금액 일시납) State - edit mode only, hidden unless clicked
+  const [showLumpSumPanel, setShowLumpSumPanel] = useState<boolean>(false);
+  const [lumpSumAmountStr, setLumpSumAmountStr] = useState<string>('');
+  const [lumpSumDate, setLumpSumDate] = useState<string>('');
+  const [isSettlingLumpSum, setIsSettlingLumpSum] = useState<boolean>(false);
+
+  const editingInstallmentMeta = React.useMemo(() => {
+    if (!isEditMode || !editingTransaction) return null;
+    return parseInstallmentMeta(editingTransaction);
+  }, [isEditMode, editingTransaction]);
+
+  const lumpSumEstimate = React.useMemo(() => {
+    if (
+      !isEditMode ||
+      !editingTransaction ||
+      !editingInstallmentMeta ||
+      editingInstallmentMeta.isSettled ||
+      editingInstallmentMeta.current >= editingInstallmentMeta.total
+    ) {
+      return null;
+    }
+    const savedPlans = loadInstallmentPlans(spreadsheetId || analysis?.spreadsheetId);
+    return estimateRemainingInstallmentPayoff({
+      targetTx: editingTransaction,
+      meta: editingInstallmentMeta,
+      allTransactions: transactions,
+      savedPlans,
+    });
+  }, [isEditMode, editingTransaction, editingInstallmentMeta, transactions, spreadsheetId, analysis?.spreadsheetId]);
+
+  useEffect(() => {
+    setShowLumpSumPanel(false);
+    setIsSettlingLumpSum(false);
+    if (lumpSumEstimate && editingTransaction) {
+      setLumpSumAmountStr(lumpSumEstimate.remainingScheduledAmount.toLocaleString('ko-KR'));
+      setLumpSumDate(editingTransaction.date || formatLocalYMD(new Date()));
+    }
+  }, [editingTransaction?.id, lumpSumEstimate?.remainingScheduledAmount]);
+
+  const handleConfirmLumpSumPayoff = async () => {
+    if (!editingTransaction || !editingInstallmentMeta || !onSettleInstallmentLumpSum) return;
+    const parsedPayoff = parseInt(lumpSumAmountStr.replace(/[^0-9]/g, '') || '0', 10);
+    if (!parsedPayoff || parsedPayoff <= 0) {
+      return;
+    }
+    setIsSettlingLumpSum(true);
+    try {
+      await onSettleInstallmentLumpSum({
+        targetTx: editingTransaction,
+        payoffAmount: parsedPayoff,
+        payoffDate: lumpSumDate || editingTransaction.date,
+        fromIndex: editingInstallmentMeta.current,
+        totalMonths: editingInstallmentMeta.total,
+        baseDescription: editingInstallmentMeta.baseDescription,
+        totalPrincipal:
+          lumpSumEstimate?.matchedPlan?.totalPrincipal || editingInstallmentMeta.totalPrincipal,
+        startDate: lumpSumEstimate?.matchedPlan?.startDate || editingInstallmentMeta.startDate,
+        planId: lumpSumEstimate?.matchedPlan?.id,
+      });
+      setShowLumpSumPanel(false);
+      if (isModal && onClose) {
+        onClose();
+      }
+    } catch {
+      // Error toast already handled by parent
+    } finally {
+      setIsSettlingLumpSum(false);
+    }
+  };
 
   useEffect(() => {
     if (type !== 'expense') {
@@ -1839,29 +1914,147 @@ export const ExpenseInputForm: React.FC<ExpenseInputFormProps> = ({
 
       {/* Mode-specific Top Sub-banner */}
       {isEditMode ? (
-        <div className="px-5 py-2.5 bg-blue-50 border-b border-blue-200 flex items-center justify-between gap-2 text-xs text-blue-950 font-bold whitespace-nowrap overflow-x-auto scrollbar-none">
-          <div className="flex items-center gap-2 shrink-0">
-            <Info className="w-4 h-4 text-blue-600 shrink-0" />
-            <span>
-              거래 일자:{' '}
-              <strong className="text-blue-900 underline">{formatShortDate(date || '')}</strong>{' '}
-              <span className="text-blue-600 text-[11px] font-normal">({date})</span>
-            </span>
-            {(() => {
-              const instMeta = editingTransaction ? parseInstallmentMeta(editingTransaction) : null;
-              if (!instMeta) return null;
-              return (
-                <span className="px-2 py-0.5 bg-indigo-100 text-indigo-800 border border-indigo-300 rounded-md text-[11px] font-black shrink-0">
-                  💳 할부 {instMeta.current}/{instMeta.total}
-                  {instMeta.isInterestFree ? ' 무이자' : instMeta.rateLabel ? ` (${instMeta.rateLabel})` : ''}
-                </span>
-              );
-            })()}
+        <>
+          <div className="px-5 py-2.5 bg-blue-50 border-b border-blue-200 flex items-center justify-between gap-2 text-xs text-blue-950 font-bold whitespace-nowrap overflow-x-auto scrollbar-none">
+            <div className="flex items-center gap-2 shrink-0">
+              <Info className="w-4 h-4 text-blue-600 shrink-0" />
+              <span>
+                거래 일자:{' '}
+                <strong className="text-blue-900 underline">{formatShortDate(date || '')}</strong>{' '}
+                <span className="text-blue-600 text-[11px] font-normal">({date})</span>
+              </span>
+              {editingInstallmentMeta && (
+                editingInstallmentMeta.isSettled ? (
+                  <span className="px-2 py-0.5 bg-emerald-100 text-emerald-800 border border-emerald-300 rounded-md text-[11px] font-black shrink-0">
+                    ✓ 할부 일시납 완료
+                  </span>
+                ) : (
+                  <span className="px-2 py-0.5 bg-indigo-100 text-indigo-800 border border-indigo-300 rounded-md text-[11px] font-black shrink-0">
+                    💳 할부 {editingInstallmentMeta.current}/{editingInstallmentMeta.total}
+                    {editingInstallmentMeta.isInterestFree
+                      ? ' 무이자'
+                      : editingInstallmentMeta.rateLabel
+                      ? ` (${editingInstallmentMeta.rateLabel})`
+                      : ''}
+                  </span>
+                )
+              )}
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {lumpSumEstimate && onSettleInstallmentLumpSum && (
+                <button
+                  type="button"
+                  onClick={() => setShowLumpSumPanel((prev) => !prev)}
+                  className={`px-2 py-0.5 rounded-md text-[11px] font-black border transition cursor-pointer shrink-0 ${
+                    showLumpSumPanel
+                      ? 'bg-indigo-700 text-white border-indigo-700'
+                      : 'bg-white text-indigo-700 border-indigo-300 hover:bg-indigo-50'
+                  }`}
+                  title="남은 할부 회차를 한 번에 일시납으로 정산하고 이후 예정 회차를 자동 삭제합니다"
+                >
+                  {showLumpSumPanel ? '일시납 닫기' : '남은 금액 일시납'}
+                </button>
+              )}
+              <span className="px-2 py-0.5 bg-blue-600 text-white rounded-md text-[11px] font-extrabold shrink-0">
+                {editingTransaction?.sheetTitle || activeSheetTitle} 시트
+              </span>
+            </div>
           </div>
-          <span className="px-2 py-0.5 bg-blue-600 text-white rounded-md text-[11px] font-extrabold shrink-0">
-            {editingTransaction?.sheetTitle || activeSheetTitle} 시트에 수정 반영
-          </span>
-        </div>
+
+          {showLumpSumPanel && editingInstallmentMeta && lumpSumEstimate && onSettleInstallmentLumpSum && (
+            <div className="px-5 py-3 bg-indigo-50/90 border-b border-indigo-200 space-y-2.5 animate-in fade-in duration-150">
+              <div className="flex items-center justify-between gap-2">
+                <div className="text-xs font-black text-indigo-950 flex items-center gap-1.5">
+                  <CreditCard className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                  <span>
+                    {editingInstallmentMeta.current}~{editingInstallmentMeta.total}회차 일시납 정산 (총 {lumpSumEstimate.remainingCount}회분)
+                  </span>
+                </div>
+                {lumpSumEstimate.hasInterestDifference && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setLumpSumAmountStr(lumpSumEstimate.remainingPrincipalAmount.toLocaleString('ko-KR'))
+                    }
+                    className="px-2 py-0.5 rounded-md text-[10.5px] font-bold bg-white text-indigo-700 border border-indigo-300 hover:bg-indigo-100 transition cursor-pointer shrink-0"
+                  >
+                    잔여 원금만 ({lumpSumEstimate.remainingPrincipalAmount.toLocaleString('ko-KR')}원)
+                  </button>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-[10.5px] font-bold text-indigo-900 mb-1">
+                    최종 일시납 금액 (이자 감면 시 수정 가능)
+                  </label>
+                  <div className="relative">
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      value={lumpSumAmountStr}
+                      onChange={(e) => {
+                        const digits = e.target.value.replace(/[^0-9]/g, '');
+                        setLumpSumAmountStr(digits ? parseInt(digits, 10).toLocaleString('ko-KR') : '');
+                      }}
+                      className="w-full px-3 py-1.5 pr-7 bg-white border border-indigo-300 rounded-lg text-xs font-black text-slate-900 focus:outline-none focus:border-indigo-600"
+                    />
+                    <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-[11px] font-bold text-slate-500">
+                      원
+                    </span>
+                  </div>
+                </div>
+                <div>
+                  <label className="block text-[10.5px] font-bold text-indigo-900 mb-1">
+                    일시납 결제일
+                  </label>
+                  <input
+                    type="date"
+                    value={lumpSumDate}
+                    onChange={(e) => setLumpSumDate(e.target.value)}
+                    className="w-full px-3 py-1.5 bg-white border border-indigo-300 rounded-lg text-xs font-bold text-slate-900 focus:outline-none focus:border-indigo-600"
+                  />
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                <p className="text-[11px] text-indigo-800 font-medium">
+                  이 내역({editingInstallmentMeta.current}회차)을 일시납 금액으로 변경하고, 이후{' '}
+                  {editingInstallmentMeta.current + 1}~{editingInstallmentMeta.total}회차(
+                  {lumpSumEstimate.futureRoundsCount}건)는 시트에서 자동 삭제됩니다.
+                </p>
+                <div className="flex items-center gap-1.5 shrink-0 ml-auto">
+                  <button
+                    type="button"
+                    disabled={isSettlingLumpSum}
+                    onClick={() => setShowLumpSumPanel(false)}
+                    className="px-2.5 py-1.5 rounded-lg text-[11px] font-bold text-slate-600 bg-white border border-slate-300 hover:bg-slate-100 transition cursor-pointer"
+                  >
+                    취소
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isSettlingLumpSum || !lumpSumAmountStr.replace(/[^0-9]/g, '')}
+                    onClick={handleConfirmLumpSumPayoff}
+                    className="px-3 py-1.5 rounded-lg text-[11px] font-black text-white bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 transition cursor-pointer flex items-center gap-1"
+                  >
+                    {isSettlingLumpSum ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>처리 중...</span>
+                      </>
+                    ) : (
+                      <>
+                        <Check className="w-3.5 h-3.5" />
+                        <span>일시납 처리</span>
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+        </>
       ) : (
         <div className="px-5 py-3 bg-gradient-to-r from-blue-50 via-indigo-50 to-slate-50 border-b border-indigo-100 flex flex-wrap items-center justify-between gap-2.5">
           <div className="flex items-center gap-2">

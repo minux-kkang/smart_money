@@ -92,6 +92,14 @@ import {
   enrichTransactionsWithSubItems,
   saveSubItemsForTransaction,
 } from './services/subItemStorage';
+import {
+  InstallmentLumpSumPayload,
+  buildInstallmentSettledMemoTag,
+  isSameInstallmentSeries,
+  markInstallmentPlanSettled,
+  parseInstallmentMeta,
+  stripInstallmentSuffix,
+} from './services/installmentStorage';
 import { registerPaymentMethods } from './utils/paymentGroupUtils';
 import {
   BarChart3,
@@ -1652,11 +1660,13 @@ export default function App() {
     if (!newTxs || newTxs.length === 0) return;
 
     const resolvedItems = newTxs.map((tx, idx) => {
-      const { targetSheetTitle, monthNum } = resolveTargetTabForTx(tx);
-      return { tx, sheetTitle: targetSheetTitle, monthNum, idx };
+      const { targetSheetTitle, monthNum, yearNum } = resolveTargetTabForTx(tx);
+      return { tx, sheetTitle: targetSheetTitle, monthNum, yearNum, idx };
     });
 
-    // Update YearDashboardData across all affected months
+    const activeYearNum = Number(activeYear) || new Date().getFullYear();
+
+    // Update YearDashboardData across affected months of the currently viewed year
     setYearData((prev: YearDashboardData) => {
       let updatedCats = prev.categories.map((cat) => ({
         ...cat,
@@ -1665,7 +1675,10 @@ export default function App() {
       let totalExpense = prev.totalExpense;
       let totalIncome = prev.totalIncome;
 
-      resolvedItems.forEach(({ tx, monthNum }) => {
+      resolvedItems.forEach(({ tx, monthNum, yearNum }) => {
+        if (isYearlyUnifiedMode && yearNum && yearNum !== activeYearNum) {
+          return;
+        }
         const mIdx = Math.min(11, Math.max(0, monthNum - 1));
         let found = false;
         updatedCats = updatedCats.map((cat) => {
@@ -1777,7 +1790,13 @@ export default function App() {
     ]);
 
     try {
+      const existingTabTitles = new Set(sheetTabs.map((t) => t.title));
+      let createdNewTab = false;
+
       for (const [tabTitle, groupTxs] of groupedByTab.entries()) {
+        if (!existingTabTitles.has(tabTitle)) {
+          createdNewTab = true;
+        }
         await appendBatchTransactions(
           spreadsheetId,
           tabTitle,
@@ -1787,12 +1806,23 @@ export default function App() {
         );
       }
 
+      if (createdNewTab && accessToken) {
+        try {
+          const refreshed = await getSpreadsheetDetails(spreadsheetId, accessToken);
+          if (refreshed?.sheets?.length) {
+            setSheetTabs(refreshed.sheets);
+          }
+        } catch (e) {
+          console.warn('Failed to refresh sheet tabs after creating future year tab:', e);
+        }
+      }
+
       const tabNames = Array.from(groupedByTab.keys());
       setSyncToast({
         show: true,
         type: 'success',
         message: isMultiMonthBatch
-          ? `✅ Google 시트 ${tabNames.length}개 월(${tabNames.join(', ')})에 총 ${newTxs.length}건의 할부 내역이 자동 등록되었습니다!`
+          ? `✅ Google 시트 ${tabNames.length}개 탭(${tabNames.join(', ')})에 총 ${newTxs.length}건의 할부 내역이 자동 등록되었습니다!`
           : `✅ Google 시트 [${tabNames[0]}] 탭에 ${newTxs.length}건이 일괄 등록되었습니다!`,
       });
 
@@ -1807,6 +1837,281 @@ export default function App() {
         show: true,
         type: 'error',
         message: `Google 시트 일괄 등록 실패: ${err?.message || err}`,
+      });
+      throw err;
+    }
+  };
+
+  // Mid-Term Installment Lump-Sum Payoff Handler (남은 금액 일시납)
+  const handleSettleInstallmentLumpSum = async (payload: InstallmentLumpSumPayload) => {
+    const {
+      targetTx,
+      payoffAmount,
+      payoffDate,
+      fromIndex,
+      totalMonths,
+      baseDescription,
+      totalPrincipal,
+      startDate,
+      planId,
+    } = payload;
+
+    const cleanBaseDesc = stripInstallmentSuffix(baseDescription || targetTx.description);
+    const targetMeta = parseInstallmentMeta(targetTx) || {
+      current: fromIndex,
+      total: totalMonths,
+      isInterestFree: true,
+      totalPrincipal,
+      startDate,
+      baseDescription: cleanBaseDesc,
+      planKey: `${cleanBaseDesc}__${totalMonths}__${startDate || ''}`,
+      isSettled: false,
+    };
+
+    // Preserve user notes & recurring/special flags while replacing old installment tag with settled tag
+    const rawMemo = targetTx.memo || '';
+    const strippedMemo = rawMemo
+      .replace(/\[할부:[^\]]*\]/g, '')
+      .replace(/\(이자\s*[0-9,]+원\s*포함\)/g, '')
+      .replace(/\[정기예산\]|\[고정지출\]|\[정기지출\]|\[특별지출\]|\[비정기지출\]/g, '')
+      .trim();
+
+    const settledTag = buildInstallmentSettledMemoTag({
+      fromIndex,
+      months: totalMonths,
+      totalPrincipal: totalPrincipal || targetMeta.totalPrincipal,
+      startDate: startDate || targetMeta.startDate,
+      settledDate: payoffDate,
+    });
+
+    const memoParts: string[] = [];
+    if (targetTx.isRecurring || /\[(정기예산|고정지출|정기지출)\]/.test(rawMemo)) {
+      memoParts.push('[정기예산]');
+    } else if (targetTx.isSpecial || /\[(특별지출|비정기지출)\]/.test(rawMemo)) {
+      memoParts.push('[특별지출]');
+    }
+    memoParts.push(settledTag);
+    if (strippedMemo) memoParts.push(strippedMemo);
+
+    const updatedTargetTx: Transaction = {
+      ...targetTx,
+      date: payoffDate || targetTx.date,
+      amount: Math.max(0, Math.round(payoffAmount)),
+      description: `${cleanBaseDesc} (할부 ${fromIndex}~${totalMonths}회 일시납)`,
+      memo: memoParts.join(' ').trim(),
+    };
+
+    const isFutureSibling = (tx: Transaction) => {
+      if (tx.id === targetTx.id) return false;
+      const m = parseInstallmentMeta(tx);
+      if (!m || m.isSettled) return false;
+      return isSameInstallmentSeries(targetMeta, m) && m.current > fromIndex;
+    };
+
+    const currentViewFutureSiblings = transactions.filter(isFutureSibling);
+    const futureIdSet = new Set(currentViewFutureSiblings.map((t) => t.id));
+
+    // Update local installmentStorage plan immediately
+    markInstallmentPlanSettled(
+      {
+        planId,
+        baseDescription: cleanBaseDesc,
+        months: totalMonths,
+        startDate: startDate || targetMeta.startDate,
+        fromIndex,
+        settledDate: payoffDate || targetTx.date,
+        settledAmount: updatedTargetTx.amount,
+      },
+      spreadsheetId
+    );
+
+    // Offline / local / pendingSyncList mode
+    if (!isRealGoogleConnected || !accessToken || !spreadsheetId) {
+      setTransactions((prev) =>
+        prev
+          .filter((t) => !futureIdSet.has(t.id))
+          .map((t) => (t.id === targetTx.id ? updatedTargetTx : t))
+      );
+      setPendingSyncList((prev) => {
+        const next = prev
+          .filter((t) => !isFutureSibling(t))
+          .map((t) => (t.id === targetTx.id ? updatedTargetTx : t));
+        try {
+          localStorage.setItem(PENDING_SYNC_STORAGE_KEY, JSON.stringify(next));
+        } catch {
+          // ignore
+        }
+        return next;
+      });
+      setSyncToast({
+        show: true,
+        type: 'success',
+        message: `✅ [${cleanBaseDesc}] 남은 금액 ${updatedTargetTx.amount.toLocaleString('ko-KR')}원 일시납 완료${
+          currentViewFutureSiblings.length > 0
+            ? ` (이후 ${currentViewFutureSiblings.length}회차 자동 삭제)`
+            : ''
+        }`,
+      });
+      return;
+    }
+
+    const executeGoogleSettlement = async (token: string) => {
+      const targetTabTitle = targetTx.sheetTitle || activeSheetTitle;
+      const targetTabObj = sheetTabs.find((s) => s.title === targetTabTitle);
+      let deletedCount = 0;
+
+      // 1. Update the selected installment row FIRST (before any deletions shift rowIndex)
+      if (targetTx.rowIndex && targetTx.rowIndex > 0) {
+        let targetMapping = analysis.mapping;
+        if (targetTabTitle !== activeSheetTitle) {
+          try {
+            const tabRows = await getSheetValues(spreadsheetId, targetTabTitle, token);
+            const analyzed = analyzeSheetStructure(
+              spreadsheetId,
+              spreadsheetTitle,
+              sheetTabs,
+              targetTabTitle,
+              tabRows
+            );
+            targetMapping = analyzed.analysis.mapping;
+          } catch (e) {
+            console.warn('Could not re-analyze target tab mapping, falling back to active mapping:', e);
+          }
+        }
+        await updateTransactionRow(
+          spreadsheetId,
+          targetTabTitle,
+          targetTx.rowIndex,
+          targetMapping,
+          updatedTargetTx,
+          token
+        );
+      }
+
+      // 2. Delete future sibling rows in the current loaded tab
+      const currentTabFutureRowIndices = currentViewFutureSiblings
+        .filter((t) => (t.sheetTitle || activeSheetTitle) === activeSheetTitle)
+        .map((t) => t.rowIndex)
+        .filter((r): r is number => typeof r === 'number' && r > 0);
+
+      const activeTabObj = sheetTabs.find((s) => s.title === activeSheetTitle);
+      if (currentTabFutureRowIndices.length > 0 && activeTabObj) {
+        await deleteMultipleTransactionRows(
+          spreadsheetId,
+          activeTabObj.id,
+          currentTabFutureRowIndices,
+          token
+        );
+        deletedCount += currentTabFutureRowIndices.length;
+      }
+
+      // 3. Scan subsequent year tabs (unified mode) or subsequent month tabs (legacy mode) for remaining future rows
+      const candidateTabsToScan: Array<{ id: number; title: string }> = [];
+      if (isYearlyUnifiedMode) {
+        const targetYearNum =
+          extractYearFromDate(targetTx.date) ||
+          extractYearFromTab(targetTabTitle) ||
+          Number(activeYear) ||
+          new Date().getFullYear();
+
+        findAllYearTabs(sheetTabs).forEach((tab) => {
+          const y = extractYearFromTab(tab.title);
+          if (y !== null && y >= targetYearNum && tab.title !== activeSheetTitle) {
+            candidateTabsToScan.push(tab);
+          }
+        });
+      } else {
+        const targetMonthNum =
+          extractMonthNumberFromTab(targetTabTitle) ||
+          (targetTx.date ? parseInt(targetTx.date.split('-')[1] || '0', 10) : 0);
+
+        sheetTabs.forEach((tab) => {
+          const m = extractMonthNumberFromTab(tab.title);
+          if (m !== null && m > targetMonthNum && tab.title !== activeSheetTitle) {
+            candidateTabsToScan.push(tab);
+          }
+        });
+      }
+
+      // If targetTab itself wasn't activeSheetTitle and wasn't scanned above, include it
+      if (
+        targetTabObj &&
+        targetTabTitle !== activeSheetTitle &&
+        !candidateTabsToScan.some((t) => t.id === targetTabObj.id)
+      ) {
+        candidateTabsToScan.unshift(targetTabObj);
+      }
+
+      for (const tab of candidateTabsToScan) {
+        try {
+          const tabRows = await getSheetValues(spreadsheetId, tab.title, token);
+          if (!tabRows || tabRows.length <= 1) continue;
+          const analyzed = analyzeSheetStructure(
+            spreadsheetId,
+            spreadsheetTitle,
+            sheetTabs,
+            tab.title,
+            tabRows
+          );
+          const futureRowsInTab = analyzed.transactions
+            .filter(isFutureSibling)
+            .map((t) => t.rowIndex)
+            .filter((r): r is number => typeof r === 'number' && r > 0);
+
+          if (futureRowsInTab.length > 0) {
+            await deleteMultipleTransactionRows(spreadsheetId, tab.id, futureRowsInTab, token);
+            deletedCount += futureRowsInTab.length;
+          }
+        } catch (scanErr) {
+          console.warn(`Failed to scan future installment rows in tab [${tab.title}]:`, scanErr);
+        }
+      }
+
+      return deletedCount;
+    };
+
+    try {
+      let activeToken = accessToken;
+      let deletedCount = 0;
+
+      try {
+        deletedCount = await executeGoogleSettlement(activeToken);
+      } catch (err: any) {
+        if (err?.message?.includes('AUTH_EXPIRED') || isAuthExpiredError(err)) {
+          const refreshedToken = await refreshGoogleToken();
+          if (!refreshedToken) throw err;
+          setAccessToken(refreshedToken);
+          activeToken = refreshedToken;
+          deletedCount = await executeGoogleSettlement(activeToken);
+        } else {
+          throw err;
+        }
+      }
+
+      // Clear stale AnnualMatrixView month cache
+      if (typeof window !== 'undefined' && spreadsheetId) {
+        try {
+          localStorage.removeItem(`smart_money_annual_month_cache_${spreadsheetId}`);
+        } catch {
+          // ignore
+        }
+      }
+
+      setSyncToast({
+        show: true,
+        type: 'success',
+        message: `✅ [${cleanBaseDesc}] ${updatedTargetTx.amount.toLocaleString('ko-KR')}원 일시납 완료${
+          deletedCount > 0 ? ` (이후 ${deletedCount}회차 시트 자동 삭제)` : ''
+        }`,
+      });
+
+      await loadSheetData(spreadsheetId, activeSheetTitle, activeToken);
+    } catch (err: any) {
+      console.error('Installment lump-sum settlement error:', err);
+      setSyncToast({
+        show: true,
+        type: 'error',
+        message: `할부 일시납 처리 실패: ${err?.message || err}`,
       });
       throw err;
     }
@@ -2858,11 +3163,8 @@ export default function App() {
       <Header
         user={user}
         spreadsheetTitle={spreadsheetTitle}
-        sheetTabs={sheetTabs}
-        activeSheetTitle={activeSheetTitle}
         activeTab={activeTab}
         onChangeTab={setActiveTab}
-        onSelectSheet={handleSelectSheetTab}
         onOpenQuickInput={() => setIsInputModalOpen(true)}
         onOpenSettings={handleOpenSettings}
         onLogin={handleLogin}
@@ -2876,11 +3178,6 @@ export default function App() {
         isLoggingIn={isLoggingIn}
         isSheetLinked={isRealGoogleConnected}
         isLiveWritable={isLiveWritable}
-        activeYear={activeYear}
-        yearlySheets={yearlySheets}
-        onSelectYearSheet={handleSelectYearSheet}
-        onSelectYearTab={handleSelectYearTab}
-        isYearlyUnifiedMode={isYearlyUnifiedMode}
         hasSettingsAttention={Boolean(
           isRealGoogleConnected && (!hasSettingsTab || needsPerpetualUpgrade)
         )}
@@ -3184,6 +3481,7 @@ export default function App() {
               activeYear={activeYear}
               onSelectYearTab={handleSelectYearTab}
               requestedMonth={requestedDashboardMonth}
+              onSettleInstallmentLumpSum={handleSettleInstallmentLumpSum}
             />
           ) : (
             <YearComparisonView

@@ -28,6 +28,9 @@ export interface InstallmentPlan {
   isSpecial?: boolean;
   createdAt: number;
   schedule: InstallmentScheduleItem[];
+  settledAt?: string; // YYYY-MM-DD when settled early via lump-sum payoff
+  settledFromIndex?: number; // 1-based installment index settled from (inclusive)
+  settledAmount?: number; // actual lump-sum amount paid
 }
 
 export interface ParsedInstallmentMeta {
@@ -38,6 +41,21 @@ export interface ParsedInstallmentMeta {
   totalPrincipal?: number;
   startDate?: string;
   planKey: string;
+  baseDescription: string;
+  isSettled?: boolean;
+  settledFrom?: number;
+}
+
+export interface InstallmentLumpSumPayload {
+  targetTx: Transaction;
+  payoffAmount: number;
+  payoffDate: string;
+  fromIndex: number;
+  totalMonths: number;
+  baseDescription: string;
+  totalPrincipal?: number;
+  startDate?: string;
+  planId?: string;
 }
 
 const STORAGE_KEY_PREFIX = 'smart_money_installments_';
@@ -176,6 +194,17 @@ export function calculateInstallmentSchedule(params: {
 }
 
 /**
+ * Remove trailing installment suffixes like "(할부 2/6)" or "(할부 2~6회 일시납)"
+ */
+export function stripInstallmentSuffix(desc: string): string {
+  return String(desc || '')
+    .replace(/\s*\(할부\s*\d+\/\d+\)\s*$/u, '')
+    .replace(/\s*\(할부\s*\d+~\d+회\s*일시납\)\s*$/u, '')
+    .replace(/\s*\(할부\s*일시납\s*완료\)\s*$/u, '')
+    .trim();
+}
+
+/**
  * Format structured installment memo tag so sheet rows remain self-describing
  */
 export function buildInstallmentMemoTag(params: {
@@ -190,13 +219,70 @@ export function buildInstallmentMemoTag(params: {
 }
 
 /**
- * Parse installment metadata from either memo tag or description suffix
+ * Format structured settled installment memo tag when remaining rounds are paid off in a lump sum
+ */
+export function buildInstallmentSettledMemoTag(params: {
+  fromIndex: number;
+  months: number;
+  totalPrincipal?: number;
+  startDate?: string;
+  settledDate?: string;
+}): string {
+  const parts: string[] = [`일시납완료(${params.fromIndex}~${params.months}/${params.months})`];
+  if (params.totalPrincipal && params.totalPrincipal > 0) {
+    parts.push(`원금:${params.totalPrincipal.toLocaleString('ko-KR')}원`);
+  }
+  if (params.startDate) {
+    parts.push(`시작:${params.startDate}`);
+  }
+  if (params.settledDate) {
+    parts.push(`완납:${params.settledDate}`);
+  }
+  return `[할부:${parts.join('|')}]`;
+}
+
+/**
+ * Parse installment metadata from either memo tag or description suffix (active & early-settled)
  */
 export function parseInstallmentMeta(tx: Pick<Transaction, 'description' | 'memo' | 'date'>): ParsedInstallmentMeta | null {
   const memo = tx.memo || '';
   const desc = tx.description || '';
+  const baseDesc = stripInstallmentSuffix(desc);
 
-  // Match structured memo tag: [할부:1/6|무이자|원금:1,800,000원|시작:2026-11-13]
+  // 1. Match settled memo tag: [할부:일시납완료(2~6/6)|원금:1,800,000원|시작:2026-11-13|완납:2026-12-13]
+  const settledTagMatch = memo.match(/\[할부:일시납완료\((\d+)~(\d+)\/(\d+)\)(?:\|([^\]]*))?\]/);
+  if (settledTagMatch) {
+    const settledFrom = parseInt(settledTagMatch[1], 10);
+    const total = parseInt(settledTagMatch[3], 10);
+    const extra = settledTagMatch[4] || '';
+
+    let totalPrincipal: number | undefined;
+    const pMatch = extra.match(/원금:([0-9,]+)/);
+    if (pMatch) {
+      totalPrincipal = parseInt(pMatch[1].replace(/,/g, ''), 10) || undefined;
+    }
+
+    let startDate: string | undefined;
+    const sMatch = extra.match(/시작:(\d{4}-\d{2}-\d{2})/);
+    if (sMatch) {
+      startDate = sMatch[1];
+    }
+
+    return {
+      current: total,
+      total,
+      rateLabel: '일시납',
+      isInterestFree: true,
+      totalPrincipal,
+      startDate,
+      baseDescription: baseDesc || desc,
+      planKey: `${baseDesc}__${total}__${startDate || ''}`,
+      isSettled: true,
+      settledFrom,
+    };
+  }
+
+  // 2. Match structured active memo tag: [할부:1/6|무이자|원금:1,800,000원|시작:2026-11-13]
   const tagMatch = memo.match(/\[할부:(\d+)\/(\d+)(?:\|([^\]]*))?\]/);
   if (tagMatch) {
     const current = parseInt(tagMatch[1], 10);
@@ -218,7 +304,6 @@ export function parseInstallmentMeta(tx: Pick<Transaction, 'description' | 'memo
       startDate = sMatch[1];
     }
 
-    const baseDesc = desc.replace(/\s*\(할부\s*\d+\/\d+\)\s*$/, '').trim();
     return {
       current,
       total,
@@ -226,25 +311,135 @@ export function parseInstallmentMeta(tx: Pick<Transaction, 'description' | 'memo
       isInterestFree,
       totalPrincipal,
       startDate,
+      baseDescription: baseDesc || desc,
       planKey: `${baseDesc}__${total}__${startDate || ''}`,
+      isSettled: false,
     };
   }
 
-  // Fallback: match "(할부 1/6)" or "[할부 1/6]" in description/memo
+  // 3. Fallback: match settled description suffix "(할부 2~6회 일시납)"
+  const settledDescMatch = `${desc} ${memo}`.match(/\(할부\s*(\d+)~(\d+)회\s*일시납\)/);
+  if (settledDescMatch) {
+    const settledFrom = parseInt(settledDescMatch[1], 10);
+    const total = parseInt(settledDescMatch[2], 10);
+    return {
+      current: total,
+      total,
+      rateLabel: '일시납',
+      isInterestFree: true,
+      baseDescription: baseDesc || desc,
+      planKey: `${baseDesc}__${total}`,
+      isSettled: true,
+      settledFrom,
+    };
+  }
+
+  // 4. Fallback: match "(할부 1/6)" or "[할부 1/6]" in description/memo
   const descMatch = `${desc} ${memo}`.match(/(?:\(|\[)할부\s*(\d+)\/(\d+)(?:\)|\])/);
   if (descMatch) {
     const current = parseInt(descMatch[1], 10);
     const total = parseInt(descMatch[2], 10);
-    const baseDesc = desc.replace(/\s*\(할부\s*\d+\/\d+\)\s*$/, '').trim();
     return {
       current,
       total,
       isInterestFree: true,
+      baseDescription: baseDesc || desc,
       planKey: `${baseDesc}__${total}`,
+      isSettled: false,
     };
   }
 
   return null;
+}
+
+/**
+ * Determine whether two parsed installment metadata objects belong to the same installment series
+ */
+export function isSameInstallmentSeries(
+  a: ParsedInstallmentMeta,
+  b: ParsedInstallmentMeta
+): boolean {
+  if (a.total !== b.total) return false;
+  if (a.baseDescription.trim() !== b.baseDescription.trim()) return false;
+  if (a.startDate && b.startDate) {
+    return a.startDate === b.startDate;
+  }
+  return true;
+}
+
+/**
+ * Estimate remaining payoff summary from a selected installment transaction,
+ * combining local saved plan schedule (for cross-year accuracy + principal breakdown)
+ * with actual sheet rows in memory.
+ */
+export function estimateRemainingInstallmentPayoff(params: {
+  targetTx: Transaction;
+  meta: ParsedInstallmentMeta;
+  allTransactions: Transaction[];
+  savedPlans: InstallmentPlan[];
+}): {
+  remainingCount: number; // includes current round (fromIndex..total)
+  futureRowsInCurrentView: Transaction[]; // strictly current > fromIndex in allTransactions
+  futureRoundsCount: number; // total - fromIndex
+  remainingScheduledAmount: number;
+  remainingPrincipalAmount: number;
+  hasInterestDifference: boolean;
+  matchedPlan: InstallmentPlan | null;
+} {
+  const { targetTx, meta, allTransactions, savedPlans } = params;
+  const fromIndex = meta.current;
+  const total = meta.total;
+  const remainingCount = Math.max(1, total - fromIndex + 1);
+  const futureRoundsCount = Math.max(0, total - fromIndex);
+
+  const matchedPlan =
+    savedPlans.find(
+      (p) =>
+        p.months === total &&
+        p.description.trim() === meta.baseDescription.trim() &&
+        (!meta.startDate || p.startDate === meta.startDate)
+    ) || null;
+
+  const futureRowsInCurrentView = allTransactions.filter((t) => {
+    if (t.id === targetTx.id) return false;
+    const m = parseInstallmentMeta(t);
+    if (!m || m.isSettled) return false;
+    return isSameInstallmentSeries(meta, m) && m.current > fromIndex;
+  });
+
+  if (matchedPlan && matchedPlan.schedule.length > 0) {
+    const remainingSchedule = matchedPlan.schedule.filter((s) => s.index >= fromIndex);
+    const remainingScheduledAmount = remainingSchedule.reduce((acc, s) => acc + s.amount, 0);
+    const remainingPrincipalAmount = remainingSchedule.reduce((acc, s) => acc + s.principal, 0);
+    return {
+      remainingCount,
+      futureRowsInCurrentView,
+      futureRoundsCount,
+      remainingScheduledAmount: remainingScheduledAmount > 0 ? remainingScheduledAmount : targetTx.amount * remainingCount,
+      remainingPrincipalAmount: remainingPrincipalAmount > 0 ? remainingPrincipalAmount : remainingScheduledAmount,
+      hasInterestDifference:
+        remainingScheduledAmount > 0 &&
+        remainingPrincipalAmount > 0 &&
+        remainingPrincipalAmount < remainingScheduledAmount,
+      matchedPlan,
+    };
+  }
+
+  // Fallback when plan is not in localStorage (e.g. opened on another browser/device)
+  const knownFutureSum = futureRowsInCurrentView.reduce((acc, t) => acc + t.amount, 0);
+  const missingFutureCount = Math.max(0, futureRoundsCount - futureRowsInCurrentView.length);
+  const remainingScheduledAmount =
+    targetTx.amount + knownFutureSum + missingFutureCount * targetTx.amount;
+
+  return {
+    remainingCount,
+    futureRowsInCurrentView,
+    futureRoundsCount,
+    remainingScheduledAmount,
+    remainingPrincipalAmount: remainingScheduledAmount,
+    hasInterestDifference: false,
+    matchedPlan: null,
+  };
 }
 
 export function loadInstallmentPlans(spreadsheetId?: string | null): InstallmentPlan[] {
@@ -266,6 +461,60 @@ export function saveInstallmentPlan(plan: InstallmentPlan, spreadsheetId?: strin
     localStorage.setItem(getStorageKey(spreadsheetId), JSON.stringify(next));
   } catch (e) {
     console.warn('Failed to save installment plan:', e);
+  }
+  return next;
+}
+
+export function markInstallmentPlanSettled(
+  params: {
+    planId?: string;
+    baseDescription: string;
+    months: number;
+    startDate?: string;
+    fromIndex: number;
+    settledDate: string;
+    settledAmount: number;
+  },
+  spreadsheetId?: string | null
+): InstallmentPlan[] {
+  const existing = loadInstallmentPlans(spreadsheetId);
+  const next = existing.map((plan) => {
+    const matchesById = Boolean(params.planId && plan.id === params.planId);
+    const matchesByMeta =
+      plan.months === params.months &&
+      plan.description.trim() === params.baseDescription.trim() &&
+      (!params.startDate || plan.startDate === params.startDate);
+
+    if (!matchesById && !matchesByMeta) return plan;
+
+    const updatedSchedule = plan.schedule
+      .filter((s) => s.index <= params.fromIndex)
+      .map((s) =>
+        s.index === params.fromIndex
+          ? {
+              ...s,
+              date: params.settledDate,
+              amount: params.settledAmount,
+              principal: params.settledAmount,
+              interest: 0,
+              recordedInSheet: true,
+            }
+          : s
+      );
+
+    return {
+      ...plan,
+      settledAt: params.settledDate,
+      settledFromIndex: params.fromIndex,
+      settledAmount: params.settledAmount,
+      schedule: updatedSchedule,
+    };
+  });
+
+  try {
+    localStorage.setItem(getStorageKey(spreadsheetId), JSON.stringify(next));
+  } catch (e) {
+    console.warn('Failed to update settled installment plan:', e);
   }
   return next;
 }

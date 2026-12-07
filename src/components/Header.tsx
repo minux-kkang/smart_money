@@ -4,27 +4,21 @@ import {
   Calendar,
   Plus,
   LogOut,
-  ChevronDown,
   RefreshCw,
-  Check,
   Settings,
   BarChart3,
   TrendingUp,
   AlertTriangle,
 } from 'lucide-react';
 import { User } from 'firebase/auth';
-import { findAllYearTabs } from '../services/googleSheets';
 
 export type MainViewTab = 'matrix' | 'monthly' | 'comparison';
 
 interface HeaderProps {
   user: User | null;
   spreadsheetTitle: string;
-  sheetTabs: Array<{ id: number; title: string; hidden?: boolean }>;
-  activeSheetTitle: string;
   activeTab: MainViewTab;
   onChangeTab: (tab: MainViewTab) => void;
-  onSelectSheet: (title: string) => void;
   onOpenQuickInput: () => void;
   onOpenSettings: (initialTab?: 'sheet' | 'categories' | 'advanced') => void;
   onLogin: () => void;
@@ -34,22 +28,14 @@ interface HeaderProps {
   isLoggingIn?: boolean;
   isSheetLinked?: boolean;
   isLiveWritable?: boolean;
-  activeYear?: string;
-  yearlySheets?: Array<{ year: string; title: string; id: string }>;
-  onSelectYearSheet?: (cfg: { year: string; title: string; id: string }) => void;
-  onSelectYearTab?: (tabTitle: string) => void;
-  isYearlyUnifiedMode?: boolean;
   hasSettingsAttention?: boolean;
 }
 
 export const Header: React.FC<HeaderProps> = ({
   user,
   spreadsheetTitle,
-  sheetTabs,
-  activeSheetTitle,
   activeTab,
   onChangeTab,
-  onSelectSheet,
   onOpenQuickInput,
   onOpenSettings,
   onLogin,
@@ -59,25 +45,15 @@ export const Header: React.FC<HeaderProps> = ({
   isLoggingIn = false,
   isSheetLinked = false,
   isLiveWritable = false,
-  activeYear,
-  yearlySheets = [],
-  onSelectYearSheet,
-  onSelectYearTab,
-  isYearlyUnifiedMode = false,
   hasSettingsAttention = false,
 }) => {
   const [userMenuOpen, setUserMenuOpen] = useState(false);
-  const [yearMenuOpen, setYearMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement>(null);
-  const yearMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {
       if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
         setUserMenuOpen(false);
-      }
-      if (yearMenuRef.current && !yearMenuRef.current.contains(e.target as Node)) {
-        setYearMenuOpen(false);
       }
     };
     document.addEventListener('mousedown', handleClickOutside);
@@ -87,146 +63,23 @@ export const Header: React.FC<HeaderProps> = ({
   const needsReauth = Boolean(user && isSheetLinked && !isLiveWritable);
 
   return (
-    <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-slate-200">
+    <header className="sticky top-0 z-30 bg-white/95 backdrop-blur-md border-b border-slate-200/90">
       <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8">
-        <div className="flex items-center justify-between h-14 sm:h-16 gap-2 sm:gap-4">
-          {/* Left: Brand + Clean Year Switcher */}
-          <div className="flex items-center gap-2 sm:gap-2.5 min-w-0">
+        <div className="flex items-center justify-between h-14 sm:h-15 gap-3">
+          {/* Left: Clean Brand Only */}
+          <div className="flex items-center gap-2.5 min-w-0 shrink-0">
             <div className="w-8 h-8 rounded-xl bg-slate-900 flex items-center justify-center text-white shrink-0">
               <Wallet className="w-4 h-4" />
             </div>
-
-            <h1 className="font-bold text-sm sm:text-base text-slate-900 tracking-tight whitespace-nowrap shrink-0">
+            <h1 className="font-extrabold text-[15px] sm:text-base text-slate-900 tracking-tight whitespace-nowrap">
               스마트 가계부
             </h1>
-
-            {/* Year Switcher Dropdown */}
-            <div className="relative shrink-0" ref={yearMenuRef}>
-              <button
-                type="button"
-                onClick={() => setYearMenuOpen((prev) => !prev)}
-                className="flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200/80 text-slate-800 text-xs font-bold transition cursor-pointer whitespace-nowrap"
-                title="연도 선택"
-              >
-                <span>{activeYear || '2026'}년</span>
-                <ChevronDown className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-              </button>
-
-              {yearMenuOpen && (() => {
-                const yearTabsInFile = findAllYearTabs(sheetTabs);
-                const currentYearStr = activeYear || '2026';
-                const fileYearsSet = new Set(yearTabsInFile.map((y) => String(y.year)));
-                const externalOnly = (yearlySheets || []).filter(
-                  (cfg) => !fileYearsSet.has(cfg.year)
-                );
-
-                return (
-                  <div className="fixed sm:absolute left-3 sm:left-0 top-14 sm:top-full sm:mt-1.5 w-60 bg-white rounded-xl shadow-xl border border-slate-200 py-1.5 z-50 animate-in fade-in zoom-in-95 duration-150">
-                    <div className="px-3 py-1.5 border-b border-slate-100 flex items-center justify-between text-[11px] font-semibold text-slate-400">
-                      <span>연도 선택</span>
-                      {isYearlyUnifiedMode && (
-                        <span className="text-[10px] font-semibold text-indigo-600">통합 시트</span>
-                      )}
-                    </div>
-
-                    <div className="py-1 max-h-60 overflow-y-auto">
-                      {yearTabsInFile.length > 0 &&
-                        yearTabsInFile.map((yt) => {
-                          const yStr = String(yt.year);
-                          const isCurrent = yStr === currentYearStr && yt.title === activeSheetTitle;
-                          return (
-                            <button
-                              key={`tab-${yt.id}-${yt.title}`}
-                              type="button"
-                              onClick={() => {
-                                if (onSelectYearTab) onSelectYearTab(yt.title);
-                                else onSelectSheet(yt.title);
-                                setYearMenuOpen(false);
-                              }}
-                              className={`w-full px-3 py-2 text-left flex items-center justify-between text-xs transition cursor-pointer ${
-                                isCurrent
-                                  ? 'bg-blue-50 text-blue-800 font-bold'
-                                  : 'text-slate-700 hover:bg-slate-50 font-medium'
-                              }`}
-                            >
-                              <div className="min-w-0 pr-2">
-                                <span className="block">{yt.year}년</span>
-                                <span className="text-[11px] text-slate-400 block truncate">
-                                  [{yt.title}] 탭
-                                </span>
-                              </div>
-                              {isCurrent && <Check className="w-4 h-4 text-blue-600 shrink-0" />}
-                            </button>
-                          );
-                        })}
-
-                      {externalOnly.length > 0 ? (
-                        externalOnly.map((cfg) => {
-                          const isCurrent = cfg.year === currentYearStr && yearTabsInFile.length === 0;
-                          return (
-                            <button
-                              key={`ext-${cfg.year}-${cfg.id}`}
-                              type="button"
-                              onClick={() => {
-                                if (onSelectYearSheet) onSelectYearSheet(cfg);
-                                setYearMenuOpen(false);
-                              }}
-                              className={`w-full px-3 py-2 text-left flex items-center justify-between text-xs transition cursor-pointer ${
-                                isCurrent
-                                  ? 'bg-blue-50 text-blue-800 font-bold'
-                                  : 'text-slate-700 hover:bg-slate-50 font-medium'
-                              }`}
-                            >
-                              <div className="min-w-0 pr-2">
-                                <span className="block">{cfg.year}년</span>
-                                <span className="text-[11px] text-slate-400 block truncate">
-                                  {cfg.title}
-                                </span>
-                              </div>
-                              {isCurrent && <Check className="w-4 h-4 text-blue-600 shrink-0" />}
-                            </button>
-                          );
-                        })
-                      ) : yearTabsInFile.length === 0 ? (
-                        <button
-                          type="button"
-                          onClick={() => setYearMenuOpen(false)}
-                          className="w-full px-3 py-2 text-left flex items-center justify-between text-xs bg-blue-50 text-blue-800 font-bold cursor-pointer"
-                        >
-                          <div className="min-w-0 pr-2">
-                            <span className="block">{currentYearStr}년</span>
-                            <span className="text-[11px] text-slate-400 block truncate">
-                              {spreadsheetTitle}
-                            </span>
-                          </div>
-                          <Check className="w-4 h-4 text-blue-600 shrink-0" />
-                        </button>
-                      ) : null}
-                    </div>
-
-                    <div className="px-2 pt-1.5 border-t border-slate-100">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setYearMenuOpen(false);
-                          onOpenSettings('sheet');
-                        }}
-                        className="w-full px-2.5 py-1.5 rounded-lg text-[11px] font-semibold text-slate-600 hover:text-slate-900 hover:bg-slate-100 flex items-center justify-between transition cursor-pointer"
-                      >
-                        <span>연도 추가 · 시트 관리</span>
-                        <Settings className="w-3.5 h-3.5 text-slate-400" />
-                      </button>
-                    </div>
-                  </div>
-                );
-              })()}
-            </div>
           </div>
 
           {/* Center: Clean 3-Tab Primary Navigation (Desktop) */}
           <nav
             aria-label="주요 화면"
-            className="hidden lg:flex items-center p-1 bg-slate-100 rounded-xl border border-slate-200/70"
+            className="hidden lg:flex items-center p-1 bg-slate-100/90 rounded-xl border border-slate-200/70"
           >
             <button
               type="button"
@@ -270,7 +123,6 @@ export const Header: React.FC<HeaderProps> = ({
 
           {/* Right: Primary Input CTA + Auth + Settings */}
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0" ref={menuRef}>
-            {/* Subtle Refresh */}
             {isSheetLinked && (
               <button
                 type="button"
@@ -294,7 +146,7 @@ export const Header: React.FC<HeaderProps> = ({
               <span className="hidden sm:inline">지출 입력</span>
             </button>
 
-            {/* Auth Control (Always Visibly Exposed) */}
+            {/* Auth Control */}
             {!user ? (
               <button
                 type="button"
@@ -341,17 +193,17 @@ export const Header: React.FC<HeaderProps> = ({
                 <button
                   type="button"
                   onClick={() => setUserMenuOpen((prev) => !prev)}
-                  className="flex items-center gap-1 p-1 rounded-full hover:bg-slate-100 transition cursor-pointer border border-slate-200"
+                  className="flex items-center p-0.5 rounded-full hover:bg-slate-100 transition cursor-pointer border border-slate-200"
                   title={user.displayName || user.email || '계정'}
                 >
                   {user.photoURL ? (
                     <img
                       src={user.photoURL}
                       alt="Profile"
-                      className="w-6 h-6 sm:w-7 sm:h-7 rounded-full object-cover"
+                      className="w-7 h-7 rounded-full object-cover"
                     />
                   ) : (
-                    <div className="w-6 h-6 sm:w-7 sm:h-7 rounded-full bg-slate-800 text-white font-bold text-xs flex items-center justify-center">
+                    <div className="w-7 h-7 rounded-full bg-slate-800 text-white font-bold text-xs flex items-center justify-center">
                       {(user.displayName || user.email || 'U')[0].toUpperCase()}
                     </div>
                   )}
