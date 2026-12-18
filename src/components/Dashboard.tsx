@@ -119,7 +119,7 @@ interface DashboardProps {
   isYearlyUnifiedMode?: boolean;
   activeYear?: string;
   onSelectYearTab?: (tabTitle: string) => void;
-  requestedMonth?: { month: string; seq: number } | null;
+  requestedMonth?: { month: string; year?: number; seq: number } | null;
   onSettleInstallmentLumpSum?: (payload: InstallmentLumpSumPayload) => Promise<void>;
 }
 
@@ -469,12 +469,15 @@ export const Dashboard: React.FC<DashboardProps> = ({
     }
   }, [activeSheetTitle]);
 
-  // Honor explicit month jump from AnnualMatrixView (e.g. clicking 3월 bar while browsing 2025년)
+  // Honor explicit month jump from AnnualMatrixView (including cross-year bar clicks)
   React.useEffect(() => {
-    if (requestedMonth?.month) {
+    if (!requestedMonth?.month) return;
+    if (requestedMonth.year && requestedMonth.year !== currentYearNum) {
+      pendingTargetMonthRef.current = requestedMonth.month;
+    } else {
       setSelectedMonthFilter(requestedMonth.month);
     }
-  }, [requestedMonth]);
+  }, [requestedMonth, currentYearNum]);
 
   const monthCountsMap = useMemo(() => {
     const counts: Record<number, number> = {};

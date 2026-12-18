@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
 import {
   Table,
   TrendingDown,
@@ -39,18 +39,24 @@ import {
   formatShortDate,
 } from '../types/ledger';
 import { getPaymentGroupBadge } from '../utils/paymentGroupUtils';
-import { sanitizeSubItems, getDisplayMemo } from '../services/subItemStorage';
+import {
+  sanitizeSubItems,
+  getDisplayMemo,
+  enrichTransactionsWithSubItems,
+} from '../services/subItemStorage';
 import {
   extractMonthNumberFromTab,
   extractYearFromTab,
   findAllYearTabs,
   detectSheetLayoutMode,
+  getSheetValues,
+  analyzeSheetStructure,
 } from '../services/googleSheets';
 import { ExpenseInputForm } from './ExpenseInputForm';
 
 interface AnnualMatrixViewProps {
   yearData?: YearDashboardData;
-  onSelectMonth?: (monthTitle: string) => void;
+  onSelectMonth?: (monthTitle: string, targetYear?: number) => void;
   transactions?: Transaction[];
   activeSheetTitle?: string;
   analysis?: SheetAnalysisResult;
@@ -234,6 +240,109 @@ function isPureExpenseCategory(catName?: string, customCategories?: CategoryItem
   return true;
 }
 
+interface YearMonthlySummaryBucket {
+  month: number; // 1..12
+  total: number;
+  byCategory: Record<string, number>;
+  recurring: number;
+  routine: number;
+  special: number;
+}
+
+interface TimelineMonthItem {
+  key: string; // e.g. '2026-12'
+  year: number;
+  month: number; // 1..12
+  monthLabel: string; // '12월'
+  shortYear: string; // "'26"
+  isYearBoundary: boolean; // true when prev item has a different year (for vertical divider)
+  showYearTag: boolean; // true at first item or year transition
+  isActiveYear: boolean;
+  isCurrentCalendarMonth: boolean;
+  total: number;
+  byCategory: Record<string, number>;
+  recurring: number;
+  routine: number;
+  special: number;
+}
+
+/**
+ * Aggregate raw transactions of a single year tab into 12 monthly expense buckets
+ */
+function aggregateYearTransactionsToMonthly(
+  txs: Transaction[],
+  customCategories?: CategoryItem[]
+): YearMonthlySummaryBucket[] {
+  const buckets: YearMonthlySummaryBucket[] = Array.from({ length: 12 }, (_, idx) => ({
+    month: idx + 1,
+    total: 0,
+    byCategory: {},
+    recurring: 0,
+    routine: 0,
+    special: 0,
+  }));
+
+  if (!txs || txs.length === 0) return buckets;
+
+  txs.forEach((t) => {
+    if (!t) return;
+    if (t.type && t.type !== 'expense') return;
+    const m = extractMonthNumber(t.date, t.sheetTitle);
+    if (m === null || m < 1 || m > 12) return;
+    const bucket = buckets[m - 1];
+
+    const isRecFlag = Boolean(
+      t.isRecurring ||
+        t.memo?.includes('[정기예산]') ||
+        t.memo?.includes('[고정지출]') ||
+        t.memo?.includes('[정기지출]') ||
+        t.memo?.includes('[고정]')
+    );
+    const isSpecFlag = Boolean(
+      t.isSpecial ||
+        t.memo?.includes('[특별지출]') ||
+        t.memo?.includes('[비정기지출]') ||
+        t.memo?.includes('[특별]') ||
+        t.memo?.includes('[비정기]')
+    );
+
+    const cleanSubs = sanitizeSubItems(t.subItems);
+    if (cleanSubs.length > 0) {
+      cleanSubs.forEach((sub) => {
+        const subCat = (sub.category || t.category || '기타').trim();
+        if (!isPureExpenseCategory(subCat, customCategories)) return;
+        const amt = Number(sub.amount) || 0;
+        if (amt <= 0) return;
+        bucket.byCategory[subCat] = (bucket.byCategory[subCat] || 0) + amt;
+        bucket.total += amt;
+        if (isRecFlag || FIXED_BUDGET_CATEGORIES.has(subCat)) {
+          bucket.recurring += amt;
+        } else if (isSpecFlag || SPECIAL_EXPENSE_CATEGORIES.has(subCat)) {
+          bucket.special += amt;
+        } else {
+          bucket.routine += amt;
+        }
+      });
+    } else {
+      const cat = (t.category || '기타').trim();
+      if (!isPureExpenseCategory(cat, customCategories)) return;
+      const amt = Number(t.amount) || 0;
+      if (amt <= 0) return;
+      bucket.byCategory[cat] = (bucket.byCategory[cat] || 0) + amt;
+      bucket.total += amt;
+      if (isRecFlag || FIXED_BUDGET_CATEGORIES.has(cat)) {
+        bucket.recurring += amt;
+      } else if (isSpecFlag || SPECIAL_EXPENSE_CATEGORIES.has(cat)) {
+        bucket.special += amt;
+      } else {
+        bucket.routine += amt;
+      }
+    }
+  });
+
+  return buckets;
+}
+
 export const AnnualMatrixView: React.FC<AnnualMatrixViewProps> = ({
   yearData = USER_2026_DATA,
   onSelectMonth,
@@ -401,12 +510,109 @@ export const AnnualMatrixView: React.FC<AnnualMatrixViewProps> = ({
     });
   };
 
+  // Cached & fetched transactions of adjacent years (for continuous cross-year bar chart)
+  const [otherYearsTxMap, setOtherYearsTxMap] = useState<Record<number, Transaction[]>>({});
+  const fetchedOtherYearsRef = useRef<Set<string>>(new Set());
+
+  // Immediately hydrate adjacent years from localStorage cache (instant render without waiting for network)
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const hydrated: Record<number, Transaction[]> = {};
+    yearOptions.forEach((opt) => {
+      if (opt.year === currentYearNum) return;
+      try {
+        const key = `smart_money_annual_month_cache_${spreadsheetId || 'default'}_${opt.year}`;
+        const saved = localStorage.getItem(key);
+        if (saved) {
+          const parsed = JSON.parse(saved);
+          const sanitized = sanitizeMonthCache(parsed);
+          const flat = Object.values(sanitized).flat();
+          if (flat.length > 0) {
+            hydrated[opt.year] = flat;
+          }
+        }
+      } catch {
+        // Ignore invalid localStorage entry
+      }
+    });
+    if (Object.keys(hydrated).length > 0) {
+      setOtherYearsTxMap((prev) => {
+        const merged = { ...prev };
+        Object.entries(hydrated).forEach(([yr, list]) => {
+          const yrNum = Number(yr);
+          if (!merged[yrNum] || merged[yrNum].length === 0) {
+            merged[yrNum] = list;
+          }
+        });
+        return merged;
+      });
+    }
+  }, [yearOptions, currentYearNum, spreadsheetId]);
+
+  const fetchOtherYearTabs = useCallback(
+    async (forceRefresh = false) => {
+      if (!isRealGoogleConnected || !spreadsheetId) return;
+      const targets = yearOptions.filter((opt) => opt.year !== currentYearNum && opt.tabTitle);
+      if (targets.length === 0) return;
+
+      for (const opt of targets) {
+        if (!opt.tabTitle) continue;
+        const fetchKey = `${spreadsheetId}_${opt.year}_${opt.tabTitle}`;
+        if (!forceRefresh && fetchedOtherYearsRef.current.has(fetchKey)) continue;
+        fetchedOtherYearsRef.current.add(fetchKey);
+        try {
+          const rows = await getSheetValues(spreadsheetId, opt.tabTitle, accessToken);
+          const analyzed = analyzeSheetStructure(
+            spreadsheetId,
+            spreadsheetTitle || '',
+            sheetTabs || [],
+            opt.tabTitle,
+            rows
+          );
+          const enriched = enrichTransactionsWithSubItems(analyzed.transactions).filter(
+            (t) => !t.id?.startsWith('user-2026-') && !t.id?.startsWith('sample-')
+          );
+          setOtherYearsTxMap((prev) => ({
+            ...prev,
+            [opt.year]: enriched,
+          }));
+          // Persist into that year's localStorage cache so next visit is instant
+          try {
+            const grouped: Record<number, Transaction[]> = {};
+            for (let m = 1; m <= 12; m++) grouped[m] = [];
+            enriched.forEach((t) => {
+              const m = extractMonthNumber(t.date, t.sheetTitle || opt.tabTitle);
+              if (m !== null && m >= 1 && m <= 12) grouped[m].push(t);
+            });
+            localStorage.setItem(
+              `smart_money_annual_month_cache_${spreadsheetId}_${opt.year}`,
+              JSON.stringify(grouped)
+            );
+          } catch {
+            // Ignore quota errors
+          }
+        } catch (err) {
+          // Allow retry on transient failure
+          fetchedOtherYearsRef.current.delete(fetchKey);
+          console.warn(`Adjacent year tab (${opt.tabTitle}) fetch skipped:`, err);
+        }
+      }
+    },
+    [isRealGoogleConnected, spreadsheetId, yearOptions, currentYearNum, accessToken, spreadsheetTitle, sheetTabs]
+  );
+
+  // Background fetch adjacent year tabs for continuous chart continuity
+  useEffect(() => {
+    fetchOtherYearTabs(false);
+  }, [fetchOtherYearTabs]);
+
   // Matrix cell drill-down modal state (User request: 특정 월 특정 분류 금액 누르면 해당 항목들 리스트업 & 수정)
   const [selectedCellDetail, setSelectedCellDetail] = useState<{
     category: string;
     monthNumber: number;
     monthName: string;
     amount: number;
+    year?: number;
   } | null>(null);
 
   // In-place transaction edit modal state (Unified with ExpenseInputForm)
@@ -438,6 +644,8 @@ export const AnnualMatrixView: React.FC<AnnualMatrixViewProps> = ({
         try {
           localStorage.setItem(storageKey, JSON.stringify(grouped));
         } catch {}
+        // Refresh adjacent year tabs in the background for continuous chart accuracy
+        await fetchOtherYearTabs(true);
         setSyncProgress(`${activeTabYear}년 전체 동기화 완료!`);
         setTimeout(() => setSyncProgress(''), 3000);
         return;
@@ -827,14 +1035,26 @@ export const AnnualMatrixView: React.FC<AnnualMatrixViewProps> = ({
     };
   }, [yearData, monthCache, effectiveTransactions, activeSheetTitle, activeTabYear, isRealGoogleConnected, spreadsheetId, sheetTabs, customCategories]);
 
-  // Map each category to a distinct color
+  // Map each category to a distinct color (consistent across current + adjacent years)
   const categoryColorMap = useMemo(() => {
     const map: Record<string, string> = {};
-    effectiveYearData.categories.forEach((cat, idx) => {
-      map[cat.category] = CATEGORY_COLOR_PALETTE[idx % CATEGORY_COLOR_PALETTE.length];
+    let colorIdx = 0;
+    effectiveYearData.categories.forEach((cat) => {
+      map[cat.category] = CATEGORY_COLOR_PALETTE[colorIdx % CATEGORY_COLOR_PALETTE.length];
+      colorIdx++;
+    });
+    Object.values(otherYearsTxMap).forEach((txList) => {
+      txList.forEach((t) => {
+        if (t.type && t.type !== 'expense') return;
+        const catName = (t.category || '').trim();
+        if (catName && !map[catName] && isPureExpenseCategory(catName, customCategories)) {
+          map[catName] = CATEGORY_COLOR_PALETTE[colorIdx % CATEGORY_COLOR_PALETTE.length];
+          colorIdx++;
+        }
+      });
     });
     return map;
-  }, [effectiveYearData.categories]);
+  }, [effectiveYearData.categories, otherYearsTxMap, customCategories]);
 
   // All categories sorted by annual spending descending, then alphabetical (Strictly pure expense only)
   const allCategoriesForLegend = useMemo(() => {
@@ -992,16 +1212,224 @@ export const AnnualMatrixView: React.FC<AnnualMatrixViewProps> = ({
     };
   }, [selectedCategoryFilters, effectiveYearData.categories, months]);
 
-  // Matching items for the clicked matrix cell (Category + Month)
+  // Continuous cross-year monthly timeline for the bar chart (e.g. 25.1월..25.12월 -> 26.1월..26.12월 -> 27.1월..)
+  const calendarMonth = new Date().getMonth() + 1;
+
+  const continuousTimelineMonths = useMemo<TimelineMonthItem[]>(() => {
+    const yearSet = new Set<number>([currentYearNum]);
+    yearOptions.forEach((opt) => yearSet.add(opt.year));
+    const sortedYears = Array.from(yearSet).sort((a, b) => a - b);
+
+    const rawItems: Omit<TimelineMonthItem, 'isYearBoundary' | 'showYearTag'>[] = [];
+
+    sortedYears.forEach((yr) => {
+      const shortYr = `'${String(yr).slice(-2)}`;
+
+      if (yr === currentYearNum) {
+        // Active year: ALWAYS include all 12 months from live effectiveYearData
+        for (let mIdx = 0; mIdx < 12; mIdx++) {
+          const byCategory: Record<string, number> = {};
+          let total = 0;
+          effectiveYearData.categories.forEach((cat) => {
+            const val = cat.monthly[mIdx] || 0;
+            if (val > 0) {
+              byCategory[cat.category] = val;
+              total += val;
+            }
+          });
+          const st = monthlySpendingTypeData[mIdx];
+          rawItems.push({
+            key: `${yr}-${mIdx + 1}`,
+            year: yr,
+            month: mIdx + 1,
+            monthLabel: `${mIdx + 1}월`,
+            shortYear: shortYr,
+            isActiveYear: true,
+            isCurrentCalendarMonth: yr === calendarYear && mIdx + 1 === calendarMonth,
+            total,
+            byCategory,
+            recurring: st?.recurring || 0,
+            routine: st?.routine || 0,
+            special: st?.special || 0,
+          });
+        }
+        return;
+      }
+
+      const yearTxs = otherYearsTxMap[yr];
+      if (!yearTxs || yearTxs.length === 0) return;
+      const buckets = aggregateYearTransactionsToMonthly(yearTxs, customCategories);
+
+      if (yr < currentYearNum) {
+        // Past year: include from first month with data through 12월 so it connects seamlessly to next year's 1월
+        const firstNonZeroIdx = buckets.findIndex((b) => b.total > 0);
+        if (firstNonZeroIdx === -1) return;
+        for (let mIdx = firstNonZeroIdx; mIdx < 12; mIdx++) {
+          const b = buckets[mIdx];
+          rawItems.push({
+            key: `${yr}-${b.month}`,
+            year: yr,
+            month: b.month,
+            monthLabel: `${b.month}월`,
+            shortYear: shortYr,
+            isActiveYear: false,
+            isCurrentCalendarMonth: yr === calendarYear && b.month === calendarMonth,
+            total: b.total,
+            byCategory: b.byCategory,
+            recurring: b.recurring,
+            routine: b.routine,
+            special: b.special,
+          });
+        }
+      } else {
+        // Future year: include 1월 through the last month that has scheduled data (e.g. future installments)
+        let lastNonZeroIdx = -1;
+        for (let i = buckets.length - 1; i >= 0; i--) {
+          if (buckets[i].total > 0) {
+            lastNonZeroIdx = i;
+            break;
+          }
+        }
+        if (lastNonZeroIdx === -1) return;
+        for (let mIdx = 0; mIdx <= lastNonZeroIdx; mIdx++) {
+          const b = buckets[mIdx];
+          rawItems.push({
+            key: `${yr}-${b.month}`,
+            year: yr,
+            month: b.month,
+            monthLabel: `${b.month}월`,
+            shortYear: shortYr,
+            isActiveYear: false,
+            isCurrentCalendarMonth: yr === calendarYear && b.month === calendarMonth,
+            total: b.total,
+            byCategory: b.byCategory,
+            recurring: b.recurring,
+            routine: b.routine,
+            special: b.special,
+          });
+        }
+      }
+    });
+
+    return rawItems.map((item, idx) => {
+      const prev = idx > 0 ? rawItems[idx - 1] : null;
+      const isYearBoundary = prev !== null && prev.year !== item.year;
+      return {
+        ...item,
+        isYearBoundary,
+        showYearTag: idx === 0 || isYearBoundary,
+      };
+    });
+  }, [
+    currentYearNum,
+    yearOptions,
+    effectiveYearData.categories,
+    monthlySpendingTypeData,
+    otherYearsTxMap,
+    customCategories,
+    calendarYear,
+    calendarMonth,
+  ]);
+
+  const isMultiYearTimeline = useMemo(() => {
+    if (continuousTimelineMonths.length <= 1) return false;
+    return (
+      continuousTimelineMonths[0].year !==
+      continuousTimelineMonths[continuousTimelineMonths.length - 1].year
+    );
+  }, [continuousTimelineMonths]);
+
+  const timelineRangeLabel = useMemo(() => {
+    if (continuousTimelineMonths.length === 0) return '1월 ~ 12월';
+    const first = continuousTimelineMonths[0];
+    const last = continuousTimelineMonths[continuousTimelineMonths.length - 1];
+    if (first.year === last.year) {
+      return `${first.month}월 ~ ${last.month}월`;
+    }
+    return `${String(first.year).slice(-2)}.${first.month}월 ~ ${String(last.year).slice(-2)}.${last.month}월`;
+  }, [continuousTimelineMonths]);
+
+  // Continuous timeline horizontal scroll state & auto-scroll to current month
+  const chartScrollRef = useRef<HTMLDivElement>(null);
+  const barButtonRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const hasAutoScrolledOnceRef = useRef<boolean>(false);
+  const [canScrollChartLeft, setCanScrollChartLeft] = useState<boolean>(false);
+  const [canScrollChartRight, setCanScrollChartRight] = useState<boolean>(false);
+
+  const updateChartScrollButtons = useCallback(() => {
+    const el = chartScrollRef.current;
+    if (!el) return;
+    const maxScroll = el.scrollWidth - el.clientWidth;
+    setCanScrollChartLeft(el.scrollLeft > 4);
+    setCanScrollChartRight(maxScroll - el.scrollLeft > 4);
+  }, []);
+
+  const handlePanChart = (direction: 'left' | 'right') => {
+    const el = chartScrollRef.current;
+    if (!el) return;
+    const step = Math.max(200, Math.round(el.clientWidth * 0.65));
+    el.scrollBy({ left: direction === 'left' ? -step : step, behavior: 'smooth' });
+  };
+
+  const targetScrollKey = useMemo(() => {
+    if (currentYearNum === calendarYear) {
+      return `${calendarYear}-${calendarMonth}`;
+    }
+    const yearItems = continuousTimelineMonths.filter((m) => m.year === currentYearNum);
+    const lastWithData = [...yearItems].reverse().find((m) => m.total > 0);
+    return lastWithData ? lastWithData.key : `${currentYearNum}-12`;
+  }, [currentYearNum, calendarYear, calendarMonth, continuousTimelineMonths]);
+
+  const targetScrollIndex = useMemo(
+    () => continuousTimelineMonths.findIndex((m) => m.key === targetScrollKey),
+    [continuousTimelineMonths, targetScrollKey]
+  );
+
+  // Auto-scroll so the current calendar month (or active year's latest data month) is comfortably visible
+  useEffect(() => {
+    const rafId = window.requestAnimationFrame(() => {
+      const container = chartScrollRef.current;
+      const targetEl = barButtonRefs.current[targetScrollKey];
+      if (!container) return;
+      if (targetEl && container.scrollWidth > container.clientWidth) {
+        const rightMargin = container.clientWidth < 640 ? 24 : 72;
+        const desiredLeft =
+          targetEl.offsetLeft + targetEl.offsetWidth - container.clientWidth + rightMargin;
+        const maxScroll = Math.max(0, container.scrollWidth - container.clientWidth);
+        const clamped = Math.max(0, Math.min(desiredLeft, maxScroll));
+        container.scrollTo({
+          left: clamped,
+          behavior: hasAutoScrolledOnceRef.current ? 'smooth' : 'auto',
+        });
+        hasAutoScrolledOnceRef.current = true;
+      }
+      updateChartScrollButtons();
+    });
+    return () => window.cancelAnimationFrame(rafId);
+  }, [currentYearNum, targetScrollKey, targetScrollIndex, updateChartScrollButtons]);
+
+  // Keep scroll button enabled states fresh on viewport resize
+  useEffect(() => {
+    updateChartScrollButtons();
+    window.addEventListener('resize', updateChartScrollButtons);
+    return () => window.removeEventListener('resize', updateChartScrollButtons);
+  }, [updateChartScrollButtons, continuousTimelineMonths.length]);
+
+  // Matching items for the clicked matrix cell (Category + Month, supports cross-year bars)
   const cellDetailItems = useMemo<MatchedMatrixItem[]>(() => {
     if (!selectedCellDetail) return [];
 
-    const { category, monthNumber } = selectedCellDetail;
+    const { category, monthNumber, year: detailYear } = selectedCellDetail;
     const results: MatchedMatrixItem[] = [];
 
     // Determine candidate transactions for this month:
     let candidateTxs: Transaction[] = [];
-    if (monthCache[monthNumber] !== undefined) {
+    if (detailYear && detailYear !== currentYearNum) {
+      const yrTxs = otherYearsTxMap[detailYear] || [];
+      candidateTxs = yrTxs.filter(
+        (t) => extractMonthNumber(t.date, t.sheetTitle) === monthNumber
+      );
+    } else if (monthCache[monthNumber] !== undefined) {
       candidateTxs = monthCache[monthNumber];
     } else {
       const activeMonth = extractMonthNumber(undefined, activeSheetTitle);
@@ -1079,7 +1507,10 @@ export const AnnualMatrixView: React.FC<AnnualMatrixViewProps> = ({
     return results;
   }, [
     selectedCellDetail,
+    currentYearNum,
+    otherYearsTxMap,
     monthCache,
+    activeSheetTitle,
     effectiveTransactions,
     localTxOverrides,
   ]);
@@ -1296,7 +1727,7 @@ export const AnnualMatrixView: React.FC<AnnualMatrixViewProps> = ({
         </div>
       </div>
 
-      {/* Monthly Expenditure Bar Trends (Stacked Bars, Category Filter & Dual View Modes) */}
+      {/* Monthly Expenditure Bar Trends (Continuous Cross-Year Timeline, Stacked Bars & Auto-Scroll) */}
       <div className="p-4 sm:p-6 bg-white rounded-2xl border border-slate-200 shadow-2xs overflow-hidden">
         <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 mb-3">
           <div>
@@ -1304,15 +1735,23 @@ export const AnnualMatrixView: React.FC<AnnualMatrixViewProps> = ({
               <Sparkles className="w-4 h-4 text-blue-600 shrink-0" />
               <span className="whitespace-nowrap">
                 {selectedCategoryFilters.length === 0
-                  ? `${effectiveYearData.year}년 월별 총 지출 추이 (1월 ~ 12월)`
+                  ? isMultiYearTimeline
+                    ? `월별 총 지출 추이 (${timelineRangeLabel})`
+                    : `${effectiveYearData.year}년 월별 총 지출 추이 (${timelineRangeLabel})`
                   : selectedCategoryFilters.length === 1
-                  ? `${effectiveYearData.year}년 월별 [${selectedCategoryFilters[0]}] 지출 추이`
+                  ? isMultiYearTimeline
+                    ? `월별 [${selectedCategoryFilters[0]}] 지출 추이 (${timelineRangeLabel})`
+                    : `${effectiveYearData.year}년 월별 [${selectedCategoryFilters[0]}] 지출 추이`
+                  : isMultiYearTimeline
+                  ? `월별 선택 카테고리 지출 추이 (${selectedCategoryFilters.length}개 · ${timelineRangeLabel})`
                   : `${effectiveYearData.year}년 월별 선택 카테고리 지출 추이 (${selectedCategoryFilters.length}개 선택)`}
               </span>
             </h3>
             <p className="text-xs text-slate-500 mt-0.5">
               {selectedCategoryFilters.length === 0
-                ? '하단 카테고리를 클릭하면 여러 카테고리를 동시에 선택하여 비교할 수 있습니다.'
+                ? isMultiYearTimeline
+                  ? '좌우로 스크롤해 지난 연도와 예정 할부 월까지 연속적으로 확인하고, 막대를 눌러 해당 월 가계부로 이동하세요.'
+                  : '하단 카테고리를 클릭하면 여러 카테고리를 동시에 선택하여 비교할 수 있습니다.'
                 : selectedCategoryFilters.length === 1
                 ? `현재 '${selectedCategoryFilters[0]}' 카테고리를 필터링 중입니다. 다른 카테고리를 추가로 클릭하면 멀티 비교가 가능합니다.`
                 : `현재 ${selectedCategoryFilters.join(', ')} (${selectedCategoryFilters.length}개) 카테고리를 멀티 비교 중입니다.`}
@@ -1364,20 +1803,55 @@ export const AnnualMatrixView: React.FC<AnnualMatrixViewProps> = ({
               if (selectedCategoriesData) {
                 return (
                   <span className="text-[11px] font-bold px-2.5 py-1 rounded-lg bg-indigo-50 text-indigo-700 border border-indigo-200/80 shrink-0 whitespace-nowrap tabular-nums">
-                    선택 합계: {selectedCategoriesData.total.toLocaleString('ko-KR')}원
+                    {effectiveYearData.year}년 선택 합계: {selectedCategoriesData.total.toLocaleString('ko-KR')}원
                   </span>
                 );
               }
-              const maxVal = Math.max(...monthlyTotals, 0);
-              if (maxVal <= 0) return null;
-              const maxIdx = monthlyTotals.indexOf(maxVal);
-              const maxMonthName = maxIdx >= 0 ? months[maxIdx] : '';
+              let maxVal = 0;
+              let maxItem: TimelineMonthItem | null = null;
+              continuousTimelineMonths.forEach((item) => {
+                if (item.total > maxVal) {
+                  maxVal = item.total;
+                  maxItem = item;
+                }
+              });
+              if (maxVal <= 0 || !maxItem) return null;
+              const best = maxItem as TimelineMonthItem;
+              const bestLabel = isMultiYearTimeline
+                ? `${String(best.year).slice(-2)}.${best.monthLabel}`
+                : best.monthLabel;
               return (
                 <span className="text-[11px] font-bold px-2.5 py-1 rounded-lg bg-indigo-50 text-indigo-700 border border-indigo-200/80 shrink-0 whitespace-nowrap tabular-nums">
-                  최고 지출: {maxMonthName} ({maxVal.toLocaleString('ko-KR')}원)
+                  최고 지출: {bestLabel} ({maxVal.toLocaleString('ko-KR')}원)
                 </span>
               );
             })()}
+
+            {/* Compact horizontal pan arrows (only shown when chart overflows horizontally) */}
+            {(canScrollChartLeft || canScrollChartRight) && (
+              <div className="flex items-center bg-slate-100 rounded-lg border border-slate-200/80 p-0.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => handlePanChart('left')}
+                  disabled={!canScrollChartLeft}
+                  className="p-1 rounded-md text-slate-600 hover:bg-white hover:text-slate-900 disabled:opacity-30 disabled:hover:bg-transparent transition cursor-pointer disabled:cursor-default"
+                  title="이전 월 보기"
+                  aria-label="이전 월로 스크롤"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handlePanChart('right')}
+                  disabled={!canScrollChartRight}
+                  className="p-1 rounded-md text-slate-600 hover:bg-white hover:text-slate-900 disabled:opacity-30 disabled:hover:bg-transparent transition cursor-pointer disabled:cursor-default"
+                  title="다음 월 보기"
+                  aria-label="다음 월로 스크롤"
+                >
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
           </div>
         </div>
 
@@ -1405,7 +1879,7 @@ export const AnnualMatrixView: React.FC<AnnualMatrixViewProps> = ({
                 );
               })}
               <span className="text-indigo-700 font-semibold text-[11px] hidden sm:inline ml-1 whitespace-nowrap">
-                (연간 총 {selectedCategoriesData.total.toLocaleString('ko-KR')}원 • 월평균 {selectedCategoriesData.avg.toLocaleString('ko-KR')}원)
+                ({effectiveYearData.year}년 총 {selectedCategoriesData.total.toLocaleString('ko-KR')}원 • 월평균 {selectedCategoriesData.avg.toLocaleString('ko-KR')}원)
               </span>
             </div>
 
@@ -1422,196 +1896,338 @@ export const AnnualMatrixView: React.FC<AnnualMatrixViewProps> = ({
           </div>
         )}
 
-        {/* Visual Monthly Bars */}
-        <div className="overflow-x-auto pb-2 pt-2 scrollbar-none">
-          <div className="min-w-[520px] sm:min-w-0 grid grid-cols-12 gap-1.5 sm:gap-2.5 items-end h-44 sm:h-48">
-            {months.map((m, idx) => {
-              // 1. Filtered Categories Mode (Multi or Single Category)
-              if (selectedCategoriesData) {
-                const monthCats = selectedCategoriesData.categories
-                  .filter((c) => (c.monthly[idx] || 0) > 0)
-                  .sort((a, b) => (b.monthly[idx] || 0) - (a.monthly[idx] || 0));
-                const catAmt = selectedCategoriesData.monthlyAmts[idx] || 0;
-                const max = selectedCategoriesData.max || 1;
-                const heightPercent = catAmt > 0 ? Math.max(Math.round((catAmt / max) * 100), 8) : 0;
-                const isMax = catAmt > 0 && catAmt === Math.max(...selectedCategoriesData.monthlyAmts);
+        {/* Visual Continuous Monthly Bars */}
+        <div
+          ref={chartScrollRef}
+          onScroll={updateChartScrollButtons}
+          className="relative overflow-x-auto pb-1.5 pt-2 scrollbar-none"
+        >
+          {(() => {
+            const fullMax = Math.max(
+              ...continuousTimelineMonths.map((item) => item.total),
+              1
+            );
+            const filteredAmtsByKey: Record<
+              string,
+              { total: number; slices: Array<{ category: string; amount: number }> }
+            > = {};
+            let filteredMax = 1;
 
-                return (
-                  <button
-                    key={m}
-                    type="button"
-                    onClick={() => {
-                      if (monthCats.length === 1) {
-                        setSelectedCellDetail({
-                          category: monthCats[0].category,
-                          monthNumber: idx + 1,
-                          monthName: m,
-                          amount: monthCats[0].monthly[idx] || 0,
-                        });
-                      } else if (onSelectMonth) {
-                        onSelectMonth(m);
-                      }
-                    }}
-                    className="group flex flex-col items-center h-full justify-end cursor-pointer transition active:scale-95"
-                    title={`${m} 선택 항목 합계: ${catAmt.toLocaleString('ko-KR')}원\n클릭하여 상세 내역 확인`}
-                  >
-                    <span
-                      className={`text-[10px] font-bold mb-1 transition truncate max-w-full ${
-                        isMax ? 'text-indigo-600 font-black' : 'text-slate-500'
-                      }`}
+            if (selectedCategoriesData) {
+              continuousTimelineMonths.forEach((item) => {
+                const slices: Array<{ category: string; amount: number }> = [];
+                Object.entries(item.byCategory).forEach(([catName, amt]) => {
+                  if (
+                    amt > 0 &&
+                    selectedCategoryFilters.some((f) => isSameCategory(f, catName))
+                  ) {
+                    slices.push({ category: catName, amount: amt });
+                  }
+                });
+                slices.sort((a, b) => b.amount - a.amount);
+                const sum = slices.reduce((acc, s) => acc + s.amount, 0);
+                filteredAmtsByKey[item.key] = { total: sum, slices };
+                if (sum > filteredMax) filteredMax = sum;
+              });
+            }
+
+            return (
+              <div className="flex items-end gap-1.5 sm:gap-2 h-48 sm:h-52 min-w-full w-max">
+                {continuousTimelineMonths.map((item) => {
+                  const isNow = item.isCurrentCalendarMonth;
+                  const fullLabelPrefix = isMultiYearTimeline
+                    ? `${item.year}년 ${item.monthLabel}`
+                    : item.monthLabel;
+
+                  const yearDivider = item.isYearBoundary ? (
+                    <div
+                      key={`div-${item.key}`}
+                      className="self-stretch flex flex-col justify-end pb-5 mx-0.5 sm:mx-1 shrink-0"
+                      aria-hidden="true"
                     >
-                      {catAmt > 0
-                        ? catAmt >= 10000
-                          ? `${(catAmt / 10000).toFixed(0)}만`
-                          : `${catAmt.toLocaleString('ko-KR')}원`
-                        : '-'}
-                    </span>
-                    <div className="w-full bg-slate-100 rounded-t-lg overflow-hidden flex flex-col justify-end h-28 sm:h-32 group-hover:bg-slate-200/70 transition p-0.5">
-                      {catAmt > 0 ? (
-                        <div
-                          style={{ height: `${heightPercent}%` }}
-                          className="w-full rounded-t-md overflow-hidden flex flex-col-reverse justify-start transition-all duration-300 shadow-2xs"
-                        >
-                          {monthCats.map((cat) => {
-                            const sliceAmt = cat.monthly[idx] || 0;
-                            const slicePct = (sliceAmt / catAmt) * 100;
-                            const color = categoryColorMap[cat.category] || '#3B82F6';
-                            return (
-                              <div
-                                key={cat.category}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setSelectedCellDetail({
-                                    category: cat.category,
-                                    monthNumber: idx + 1,
-                                    monthName: m,
-                                    amount: sliceAmt,
-                                  });
-                                }}
-                                style={{ height: `${slicePct}%`, backgroundColor: color }}
-                                className="w-full transition-opacity hover:opacity-85 cursor-pointer"
-                                title={`${m} ${cat.category}: ${sliceAmt.toLocaleString('ko-KR')}원 (${Math.round(slicePct)}%)\n클릭하여 상세 내역 확인 및 수정`}
-                              />
-                            );
-                          })}
-                        </div>
-                      ) : (
-                        <div className="w-full h-1 bg-slate-300 rounded-full" />
-                      )}
+                      <div className="h-32 sm:h-36 border-l border-dashed border-slate-300" />
                     </div>
-                    <span
-                      className={`text-xs font-black mt-1.5 transition ${
-                        isMax ? 'text-indigo-700 font-black' : 'text-slate-700 group-hover:text-blue-600'
-                      }`}
-                    >
-                      {m}
-                    </span>
-                  </button>
-                );
-              }
+                  ) : null;
 
-              // 2. Full Month Multi-category or Spending Type Mode
-              const amt = monthlyTotals[idx];
-              const max = Math.max(...monthlyTotals, 1);
-              const heightPercent = amt > 0 ? Math.max(Math.round((amt / max) * 100), 6) : 0;
-              const isMax = amt === Math.max(...monthlyTotals);
+                  // 1. Filtered Categories Mode (Multi or Single Category across timeline)
+                  if (selectedCategoriesData) {
+                    const entry = filteredAmtsByKey[item.key] || { total: 0, slices: [] };
+                    const catAmt = entry.total;
+                    const monthCats = entry.slices;
+                    const heightPercent =
+                      catAmt > 0 ? Math.max(Math.round((catAmt / filteredMax) * 100), 8) : 0;
+                    const isMax = catAmt > 0 && catAmt === filteredMax;
 
-              const monthCats = effectiveYearData.categories
-                .filter((c) => (c.monthly[idx] || 0) > 0)
-                .sort((a, b) => (b.monthly[idx] || 0) - (a.monthly[idx] || 0));
+                    return (
+                      <React.Fragment key={item.key}>
+                        {yearDivider}
+                        <button
+                          ref={(el) => {
+                            barButtonRefs.current[item.key] = el;
+                          }}
+                          type="button"
+                          onClick={() => {
+                            if (monthCats.length === 1) {
+                              setSelectedCellDetail({
+                                category: monthCats[0].category,
+                                monthNumber: item.month,
+                                monthName: item.monthLabel,
+                                amount: monthCats[0].amount,
+                                year: item.year,
+                              });
+                            } else if (onSelectMonth) {
+                              onSelectMonth(item.monthLabel, item.year);
+                            }
+                          }}
+                          className="group flex-1 min-w-[48px] sm:min-w-[56px] flex flex-col items-center h-full justify-end cursor-pointer transition active:scale-95"
+                          title={`${fullLabelPrefix} 선택 항목 합계: ${catAmt.toLocaleString('ko-KR')}원\n클릭하여 상세 내역 확인`}
+                        >
+                          <span
+                            className={`text-[10px] font-bold mb-1 transition truncate max-w-full tabular-nums ${
+                              isMax
+                                ? 'text-indigo-600 font-black'
+                                : isNow
+                                ? 'text-indigo-700 font-extrabold'
+                                : 'text-slate-500'
+                            }`}
+                          >
+                            {catAmt > 0
+                              ? catAmt >= 10000
+                                ? `${(catAmt / 10000).toFixed(0)}만`
+                                : `${catAmt.toLocaleString('ko-KR')}원`
+                              : '-'}
+                          </span>
+                          <div
+                            className={`w-full rounded-t-lg overflow-hidden flex flex-col justify-end h-28 sm:h-32 transition p-0.5 ${
+                              isNow
+                                ? 'bg-indigo-50/90 ring-1 ring-indigo-300/80 group-hover:bg-indigo-100/70'
+                                : item.isActiveYear
+                                ? 'bg-slate-100 group-hover:bg-slate-200/70'
+                                : 'bg-slate-100/65 group-hover:bg-slate-200/60'
+                            }`}
+                          >
+                            {catAmt > 0 ? (
+                              <div
+                                style={{ height: `${heightPercent}%` }}
+                                className={`w-full rounded-t-md overflow-hidden flex flex-col-reverse justify-start transition-all duration-300 shadow-2xs ${
+                                  !item.isActiveYear && isMultiYearTimeline ? 'opacity-85' : ''
+                                }`}
+                              >
+                                {monthCats.map((slice) => {
+                                  const slicePct = (slice.amount / catAmt) * 100;
+                                  const color = categoryColorMap[slice.category] || '#3B82F6';
+                                  return (
+                                    <div
+                                      key={slice.category}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setSelectedCellDetail({
+                                          category: slice.category,
+                                          monthNumber: item.month,
+                                          monthName: item.monthLabel,
+                                          amount: slice.amount,
+                                          year: item.year,
+                                        });
+                                      }}
+                                      style={{ height: `${slicePct}%`, backgroundColor: color }}
+                                      className="w-full transition-opacity hover:opacity-85 cursor-pointer"
+                                      title={`${fullLabelPrefix} ${slice.category}: ${slice.amount.toLocaleString('ko-KR')}원 (${Math.round(slicePct)}%)\n클릭하여 상세 내역 확인 및 수정`}
+                                    />
+                                  );
+                                })}
+                              </div>
+                            ) : (
+                              <div className="w-full h-1 bg-slate-300/80 rounded-full" />
+                            )}
+                          </div>
+                          <span
+                            className={`text-xs font-black mt-1.5 transition flex items-center gap-0.5 ${
+                              isNow
+                                ? 'text-indigo-700'
+                                : isMax
+                                ? 'text-indigo-600'
+                                : item.isActiveYear
+                                ? 'text-slate-700 group-hover:text-blue-600'
+                                : 'text-slate-500 group-hover:text-blue-600'
+                            }`}
+                          >
+                            <span>{item.monthLabel}</span>
+                            {isNow && (
+                              <span
+                                className="w-1.5 h-1.5 rounded-full bg-indigo-600 shrink-0"
+                                title="이번 달"
+                              />
+                            )}
+                          </span>
+                          {isMultiYearTimeline && (
+                            <span
+                              className={`text-[10px] leading-3 h-3.5 mt-0.5 font-bold tabular-nums ${
+                                item.showYearTag
+                                  ? item.isActiveYear
+                                    ? 'text-indigo-600'
+                                    : 'text-slate-400'
+                                  : 'text-transparent select-none'
+                              }`}
+                            >
+                              {item.showYearTag ? item.shortYear : '.'}
+                            </span>
+                          )}
+                        </button>
+                      </React.Fragment>
+                    );
+                  }
 
-              const st = monthlySpendingTypeData[idx];
-              const stTotal = st?.total && st.total > 0 ? st.total : amt;
+                  // 2. Full Month Multi-Category or Spending Type Mode
+                  const amt = item.total;
+                  const heightPercent =
+                    amt > 0 ? Math.max(Math.round((amt / fullMax) * 100), 6) : 0;
+                  const isMax = amt > 0 && amt === fullMax;
 
-              return (
-                <button
-                  key={m}
-                  type="button"
-                  onClick={() => onSelectMonth && onSelectMonth(m)}
-                  className="group flex flex-col items-center h-full justify-end cursor-pointer transition active:scale-95"
-                  title={`${m}: ${amt.toLocaleString('ko-KR')}원 (클릭하여 ${m} 가계부 보기)`}
-                >
-                  <span
-                    className={`text-[10px] font-bold mb-1 transition truncate max-w-full ${
-                      isMax ? 'text-indigo-600 font-extrabold' : 'text-slate-500'
-                    }`}
-                  >
-                    {amt > 0 ? `${(amt / 10000).toFixed(0)}만` : '-'}
-                  </span>
-                  <div className="w-full bg-slate-100 rounded-t-lg overflow-hidden flex flex-col justify-end h-28 sm:h-32 group-hover:bg-slate-200/70 transition p-0.5">
-                    {amt > 0 ? (
-                      <div
-                        style={{ height: `${heightPercent}%` }}
-                        className="w-full rounded-t-md overflow-hidden flex flex-col-reverse justify-start transition-all duration-300 shadow-2xs"
+                  const monthCats = Object.entries(item.byCategory)
+                    .filter(([, val]) => val > 0)
+                    .sort((a, b) => b[1] - a[1]);
+
+                  const stTotal =
+                    item.recurring + item.routine + item.special > 0
+                      ? item.recurring + item.routine + item.special
+                      : amt;
+
+                  return (
+                    <React.Fragment key={item.key}>
+                      {yearDivider}
+                      <button
+                        ref={(el) => {
+                          barButtonRefs.current[item.key] = el;
+                        }}
+                        type="button"
+                        onClick={() =>
+                          onSelectMonth && onSelectMonth(item.monthLabel, item.year)
+                        }
+                        className="group flex-1 min-w-[48px] sm:min-w-[56px] flex flex-col items-center h-full justify-end cursor-pointer transition active:scale-95"
+                        title={`${fullLabelPrefix}: ${amt.toLocaleString('ko-KR')}원 (클릭하여 ${fullLabelPrefix} 가계부 보기)`}
                       >
-                        {chartViewMode === 'category' ? (
-                          monthCats.map((cat) => {
-                            const catAmt = cat.monthly[idx] || 0;
-                            const catPct = (catAmt / amt) * 100;
-                            const color = categoryColorMap[cat.category] || '#94A3B8';
-                            return (
-                              <div
-                                key={cat.category}
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  handleToggleCategoryFilter(cat.category);
-                                }}
-                                style={{ height: `${catPct}%`, backgroundColor: color }}
-                                className="w-full transition-opacity hover:opacity-85 cursor-pointer"
-                                title={`${cat.category}: ${catAmt.toLocaleString('ko-KR')}원 (${Math.round(catPct)}%)\n클릭하여 이 카테고리만 그래프에 보기`}
-                              />
-                            );
-                          })
-                        ) : (
-                          <>
-                            {st && st.recurring > 0 && (
-                              <div
-                                style={{
-                                  height: `${(st.recurring / stTotal) * 100}%`,
-                                  backgroundColor: '#9333EA',
-                                }}
-                                className="w-full transition-opacity hover:opacity-85"
-                                title={`📌 고정 예산: ${st.recurring.toLocaleString('ko-KR')}원 (${Math.round((st.recurring / stTotal) * 100)}%)`}
-                              />
-                            )}
-                            {st && st.routine > 0 && (
-                              <div
-                                style={{
-                                  height: `${(st.routine / stTotal) * 100}%`,
-                                  backgroundColor: '#FB7185',
-                                }}
-                                className="w-full transition-opacity hover:opacity-85"
-                                title={`🛒 일반 일상 지출: ${st.routine.toLocaleString('ko-KR')}원 (${Math.round((st.routine / stTotal) * 100)}%)`}
-                              />
-                            )}
-                            {st && st.special > 0 && (
-                              <div
-                                style={{
-                                  height: `${(st.special / stTotal) * 100}%`,
-                                  backgroundColor: '#F59E0B',
-                                }}
-                                className="w-full transition-opacity hover:opacity-85"
-                                title={`🛋️ 특별(비정기) 지출: ${st.special.toLocaleString('ko-KR')}원 (${Math.round((st.special / stTotal) * 100)}%)`}
-                              />
-                            )}
-                          </>
+                        <span
+                          className={`text-[10px] font-bold mb-1 transition truncate max-w-full tabular-nums ${
+                            isMax
+                              ? 'text-indigo-600 font-extrabold'
+                              : isNow
+                              ? 'text-indigo-700 font-extrabold'
+                              : 'text-slate-500'
+                          }`}
+                        >
+                          {amt > 0 ? `${(amt / 10000).toFixed(0)}만` : '-'}
+                        </span>
+                        <div
+                          className={`w-full rounded-t-lg overflow-hidden flex flex-col justify-end h-28 sm:h-32 transition p-0.5 ${
+                            isNow
+                              ? 'bg-indigo-50/90 ring-1 ring-indigo-300/80 group-hover:bg-indigo-100/70'
+                              : item.isActiveYear
+                              ? 'bg-slate-100 group-hover:bg-slate-200/70'
+                              : 'bg-slate-100/65 group-hover:bg-slate-200/60'
+                          }`}
+                        >
+                          {amt > 0 ? (
+                            <div
+                              style={{ height: `${heightPercent}%` }}
+                              className={`w-full rounded-t-md overflow-hidden flex flex-col-reverse justify-start transition-all duration-300 shadow-2xs ${
+                                !item.isActiveYear && isMultiYearTimeline ? 'opacity-85' : ''
+                              }`}
+                            >
+                              {chartViewMode === 'category' ? (
+                                monthCats.map(([catName, catAmt]) => {
+                                  const catPct = (catAmt / amt) * 100;
+                                  const color = categoryColorMap[catName] || '#94A3B8';
+                                  return (
+                                    <div
+                                      key={catName}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        handleToggleCategoryFilter(catName);
+                                      }}
+                                      style={{ height: `${catPct}%`, backgroundColor: color }}
+                                      className="w-full transition-opacity hover:opacity-85 cursor-pointer"
+                                      title={`${fullLabelPrefix} ${catName}: ${catAmt.toLocaleString('ko-KR')}원 (${Math.round(catPct)}%)\n클릭하여 이 카테고리만 그래프에 보기`}
+                                    />
+                                  );
+                                })
+                              ) : (
+                                <>
+                                  {item.recurring > 0 && (
+                                    <div
+                                      style={{
+                                        height: `${(item.recurring / stTotal) * 100}%`,
+                                        backgroundColor: '#9333EA',
+                                      }}
+                                      className="w-full transition-opacity hover:opacity-85"
+                                      title={`📌 고정 예산: ${item.recurring.toLocaleString('ko-KR')}원 (${Math.round((item.recurring / stTotal) * 100)}%)`}
+                                    />
+                                  )}
+                                  {item.routine > 0 && (
+                                    <div
+                                      style={{
+                                        height: `${(item.routine / stTotal) * 100}%`,
+                                        backgroundColor: '#FB7185',
+                                      }}
+                                      className="w-full transition-opacity hover:opacity-85"
+                                      title={`🛒 일반 일상 지출: ${item.routine.toLocaleString('ko-KR')}원 (${Math.round((item.routine / stTotal) * 100)}%)`}
+                                    />
+                                  )}
+                                  {item.special > 0 && (
+                                    <div
+                                      style={{
+                                        height: `${(item.special / stTotal) * 100}%`,
+                                        backgroundColor: '#F59E0B',
+                                      }}
+                                      className="w-full transition-opacity hover:opacity-85"
+                                      title={`🛋️ 특별(비정기) 지출: ${item.special.toLocaleString('ko-KR')}원 (${Math.round((item.special / stTotal) * 100)}%)`}
+                                    />
+                                  )}
+                                </>
+                              )}
+                            </div>
+                          ) : (
+                            <div className="w-full h-1 bg-slate-300/80 rounded-full" />
+                          )}
+                        </div>
+                        <span
+                          className={`text-xs font-black mt-1.5 transition flex items-center gap-0.5 ${
+                            isNow
+                              ? 'text-indigo-700'
+                              : isMax
+                              ? 'text-indigo-600'
+                              : item.isActiveYear
+                              ? 'text-slate-700 group-hover:text-blue-600'
+                              : 'text-slate-500 group-hover:text-blue-600'
+                          }`}
+                        >
+                          <span>{item.monthLabel}</span>
+                          {isNow && (
+                            <span
+                              className="w-1.5 h-1.5 rounded-full bg-indigo-600 shrink-0"
+                              title="이번 달"
+                            />
+                          )}
+                        </span>
+                        {isMultiYearTimeline && (
+                          <span
+                            className={`text-[10px] leading-3 h-3.5 mt-0.5 font-bold tabular-nums ${
+                              item.showYearTag
+                                ? item.isActiveYear
+                                  ? 'text-indigo-600'
+                                  : 'text-slate-400'
+                                : 'text-transparent select-none'
+                            }`}
+                          >
+                            {item.showYearTag ? item.shortYear : '.'}
+                          </span>
                         )}
-                      </div>
-                    ) : (
-                      <div className="w-full h-1 bg-slate-300 rounded-full" />
-                    )}
-                  </div>
-                  <span
-                    className={`text-xs font-black mt-1.5 transition ${
-                      isMax ? 'text-indigo-700 font-black' : 'text-slate-700 group-hover:text-blue-600'
-                    }`}
-                  >
-                    {m}
-                  </span>
-                </button>
-              );
-            })}
-          </div>
+                      </button>
+                    </React.Fragment>
+                  );
+                })}
+              </div>
+            );
+          })()}
         </div>
 
         {/* Clickable Legend: Clicking any category selects/filters it in the chart */}
@@ -1942,7 +2558,10 @@ export const AnnualMatrixView: React.FC<AnnualMatrixViewProps> = ({
                 <div className="min-w-0">
                   <div className="flex items-center gap-2 flex-wrap">
                     <h3 className="text-base font-black truncate">
-                      {selectedCellDetail.monthName} [{selectedCellDetail.category}] 상세 내역
+                      {selectedCellDetail.year && selectedCellDetail.year !== currentYearNum
+                        ? `${selectedCellDetail.year}년 ${selectedCellDetail.monthName}`
+                        : selectedCellDetail.monthName}{' '}
+                      [{selectedCellDetail.category}] 상세 내역
                     </h3>
                     <span className="text-[11px] font-bold px-2 py-0.5 rounded-md bg-blue-600/80 text-white">
                       총 {cellDetailItems.length}건
@@ -1983,12 +2602,18 @@ export const AnnualMatrixView: React.FC<AnnualMatrixViewProps> = ({
                   type="button"
                   onClick={() => {
                     const mName = selectedCellDetail.monthName;
+                    const yr = selectedCellDetail.year;
                     setSelectedCellDetail(null);
-                    onSelectMonth(mName);
+                    onSelectMonth(mName, yr);
                   }}
                   className="flex items-center gap-1 text-xs font-bold text-indigo-700 hover:text-indigo-900 hover:underline cursor-pointer"
                 >
-                  <span>{selectedCellDetail.monthName} 가계부 전체 보기</span>
+                  <span>
+                    {selectedCellDetail.year && selectedCellDetail.year !== currentYearNum
+                      ? `${selectedCellDetail.year}년 ${selectedCellDetail.monthName}`
+                      : selectedCellDetail.monthName}{' '}
+                    가계부 전체 보기
+                  </span>
                   <ArrowRight className="w-3.5 h-3.5" />
                 </button>
               )}

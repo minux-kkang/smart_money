@@ -395,6 +395,7 @@ export default function App() {
   const [settingsInitialTab, setSettingsInitialTab] = useState<'sheet' | 'categories' | 'advanced'>('sheet');
   const [requestedDashboardMonth, setRequestedDashboardMonth] = useState<{
     month: string;
+    year?: number;
     seq: number;
   } | null>(null);
 
@@ -3395,14 +3396,25 @@ export default function App() {
           {activeTab === 'matrix' ? (
             <AnnualMatrixView
               yearData={yearData}
-              onSelectMonth={(monthTitle) => {
+              onSelectMonth={(monthTitle, targetYear) => {
                 if (isYearlyUnifiedMode) {
                   const mMatch = monthTitle.match(/(\d{1,2})/);
                   if (mMatch) {
                     setRequestedDashboardMonth({
                       month: String(parseInt(mMatch[1], 10)),
+                      year: targetYear,
                       seq: Date.now(),
                     });
+                  }
+                  const currentActiveYearNum =
+                    extractYearFromTab(activeSheetTitle) ?? parseInt(activeYear, 10);
+                  if (targetYear && targetYear !== currentActiveYearNum) {
+                    const targetTab = findAllYearTabs(sheetTabs).find(
+                      (t) => t.year === targetYear
+                    );
+                    if (targetTab) {
+                      handleSelectYearTab(targetTab.title);
+                    }
                   }
                   setActiveTab('monthly');
                 } else {
